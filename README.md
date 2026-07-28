@@ -1,0 +1,148 @@
+<p align="center">
+  <img src="assets/grid4x3.svg" alt="grid4x3: a twelve-pane terminal grid" width="860">
+</p>
+
+# grid4x3
+
+A deterministic four-column by three-row tmux workspace.
+
+Run one command to create twelve evenly organized panes in the current
+directory. Running it again reuses the same session instead of creating a
+duplicate.
+
+```text
+┌────────┬────────┬────────┬────────┐
+│   1    │   2    │   3    │   4    │
+├────────┼────────┼────────┼────────┤
+│   5    │   6    │   7    │   8    │
+├────────┼────────┼────────┼────────┤
+│   9    │   10   │   11   │   12   │
+└────────┴────────┴────────┴────────┘
+```
+
+## Included
+
+- An exact 4 × 3 layout launcher
+- Current-directory inheritance for every pane
+- Idempotent session reuse
+- Optional initial canvas sizing
+- Persistent, user-defined pane labels
+- Optional tmux-resurrect and tmux-continuum integration
+- Isolated layout, label, static-analysis, and privacy checks
+
+The repository has no host inventory, project names, terminal output, saved
+sessions, shell history, remote-access setup, credentials, analytics, or
+telemetry.
+
+## Requirements
+
+- tmux 3.2 or newer
+- Bash 4.3 or newer
+- Python 3.10 or newer for persistent labels
+
+## Install
+
+```bash
+./install.sh
+```
+
+Then add the core configuration to `~/.tmux.conf`:
+
+```tmux
+source-file ~/.config/tmux/grid4x3.conf
+```
+
+Reload tmux:
+
+```bash
+tmux source-file ~/.tmux.conf
+```
+
+Start the grid from any directory:
+
+```bash
+grid4x3
+```
+
+The installer copies three commands into `~/.local/bin` and configuration
+fragments into `~/.config/tmux`. It does not edit shell files, edit
+`~/.tmux.conf`, download plugins, or send data anywhere.
+
+## Shortcuts
+
+After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
+
+| Key | Action |
+| --- | --- |
+| `e` | Name or clear the active pane |
+| `k` | Clear the active pane label |
+| `K` | Clear every label in the current window |
+| Arrow keys | Move between panes |
+| `o` | Move to the next pane |
+
+Labels are stored separately from application-controlled pane titles, so a
+program cannot accidentally replace them.
+
+## Configuration
+
+The launcher accepts a small set of optional environment variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GRID4X3_SESSION` | `grid4x3` | Session name |
+| `GRID4X3_ROOT` | current directory | Starting directory for every pane |
+| `GRID4X3_START_SIZE` | tmux default | Initial canvas, such as `200x60` |
+| `GRID4X3_NO_ATTACH` | `0` | Create or verify the grid without attaching |
+| `GRID4X3_SKIP_RESTORE` | `0` | Skip the optional restore wait |
+
+Example:
+
+```bash
+GRID4X3_SESSION=demo GRID4X3_START_SIZE=200x60 grid4x3
+```
+
+Session names may contain letters, numbers, dots, underscores, and hyphens.
+
+## Optional persistence
+
+Persistence requires
+[TPM](https://github.com/tmux-plugins/tpm),
+[tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect), and
+[tmux-continuum](https://github.com/tmux-plugins/tmux-continuum).
+Install TPM explicitly, then add this second line after the core configuration:
+
+```tmux
+source-file ~/.config/tmux/grid4x3-resurrect.conf
+```
+
+Install the declared plugins with the TPM install binding. The optional
+configuration saves layouts and pane labels every 15 minutes and attempts a
+restore when tmux starts. Pane-content capture is explicitly disabled because
+terminal scrollback can contain sensitive data.
+
+Use `Prefix` + `Ctrl-S` for a manual checkpoint and `Prefix` + `Ctrl-R` to
+restore. A checkpoint can restore layout metadata and working directories; it
+cannot restore process memory or live connections.
+
+## Test
+
+```bash
+./tests/test-static.sh
+./tests/test-install.sh
+./tests/test-layout.sh
+./tests/test-privacy.sh
+```
+
+The install test uses a temporary home directory. The layout test uses a
+disposable tmux socket and removes it when complete. Neither test touches
+existing user configuration or an existing tmux server.
+
+## Privacy model
+
+The public project contains only reusable implementation. Runtime state remains
+local and is excluded from version control. See [docs/PRIVACY.md](docs/PRIVACY.md)
+for the boundary and a release checklist.
+
+## License
+
+MIT

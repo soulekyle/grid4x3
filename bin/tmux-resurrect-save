@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+plugin_root="${TMUX_PLUGIN_MANAGER_PATH:-$HOME/.tmux/plugins}"
+plugin_save="${GRID4X3_RESURRECT_SAVE_SCRIPT:-$plugin_root/tmux-resurrect/scripts/save.sh}"
+wrapper="${GRID4X3_RESURRECT_WRAPPER:-$HOME/.local/bin/tmux-resurrect-save}"
+
+if [[ "${1:-}" == "configure" ]]; then
+    tmux set-option -g @resurrect-save-script-path "$wrapper"
+    exit 0
+fi
+
+if [[ ! -x "$plugin_save" ]]; then
+    echo "tmux-resurrect-save: plugin is not installed: $plugin_save" >&2
+    exit 1
+fi
+
+# tmux-resurrect collapses adjacent tab delimiters while parsing snapshots.
+# Give only empty titles a deterministic fallback before serialization.
+while IFS=$'\t' read -r pane_id pane_index marked_title; do
+    pane_title="${marked_title#x}"
+    if [[ -z "$pane_title" ]]; then
+        tmux select-pane -t "$pane_id" -T "pane-$pane_index"
+    fi
+done < <(
+    tmux list-panes \
+        -a \
+        -F '#{pane_id}	#{pane_index}	x#{pane_title}'
+)
+
+exec "$plugin_save" "${1:-}"

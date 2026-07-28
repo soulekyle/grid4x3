@@ -1,0 +1,5 @@
+* text=auto
+*.sh text eol=lf
+bin/* text eol=lf
+tmux/*.conf text eol=lf
+*.svg text eol=lf

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+tmux_bin="${TMUX_BIN:-tmux}"
+socket="${GRID4X3_SOCKET:-}"
+session="${GRID4X3_SESSION:-grid4x3}"
+root="${GRID4X3_ROOT:-$PWD}"
+start_size="${GRID4X3_START_SIZE:-}"
+no_attach="${GRID4X3_NO_ATTACH:-0}"
+skip_restore="${GRID4X3_SKIP_RESTORE:-0}"
+plugin_root="${TMUX_PLUGIN_MANAGER_PATH:-$HOME/.tmux/plugins}"
+resurrect_dir="${GRID4X3_RESURRECT_DIR:-$HOME/.local/share/tmux/resurrect}"
+restore_script="${GRID4X3_RESTORE_SCRIPT:-$plugin_root/tmux-resurrect/scripts/restore.sh}"
+
+if ! command -v "$tmux_bin" >/dev/null 2>&1; then
+    echo "grid4x3: tmux is required" >&2
+    exit 1
+fi
+
+if [[ ! "$session" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    echo "grid4x3: session names may contain letters, numbers, dots, underscores, and hyphens" >&2
+    exit 2
+fi
+
+if [[ ! -d "$root" ]]; then
+    echo "grid4x3: starting directory does not exist: $root" >&2
+    exit 2
+fi
+
+tmux_args=()
+if [[ -n "$socket" ]]; then
+    tmux_args=(-S "$socket")
+fi
+
+tmux_cmd() {
+    "$tmux_bin" "${tmux_args[@]}" "$@"
+}
+
+if [[ "$skip_restore" != "1" ]] &&
+    ! tmux_cmd list-sessions >/dev/null 2>&1 &&
+    [[ -f "$resurrect_dir/last" && -x "$restore_script" ]]; then
+    restore_session="grid4x3-restore-$$"
+    tmux_cmd new-session -d -s "$restore_session" -c "$root"
+
+    for ((attempt = 0; attempt < 80; attempt++)); do
+        restore_complete="$(
+            tmux_cmd show-options -gqv @grid4x3_restore_complete 2>/dev/null ||
+                true
+        )"
+        [[ "$restore_complete" == "1" ]] && break
+        sleep 0.1
+    done
+
+    if tmux_cmd has-session -t "=$restore_session" 2>/dev/null; then
+        tmux_cmd kill-session -t "=$restore_session"
+    fi
+fi
+
+created=0
+cleanup_failed_grid() {
+    exit_code=$?
+    if [[ "$created" == "1" ]] &&
+        tmux_cmd has-session -t "=$session" 2>/dev/null; then
+        tmux_cmd kill-session -t "=$session" || true
+    fi
+    exit "$exit_code"
+}
+trap cleanup_failed_grid ERR
+
+if ! tmux_cmd has-session -t "=$session" 2>/dev/null; then
+    new_session=(new-session -d -s "$session" -n grid -c "$root")
+    if [[ -n "$start_size" ]]; then
+        if [[ "$start_size" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+            new_session+=(-x "${BASH_REMATCH[1]}" -y "${BASH_REMATCH[2]}")
+        else
+            echo "grid4x3: GRID4X3_START_SIZE must look like 200x60" >&2
+            exit 2
+        fi
+    fi
+
+    tmux_cmd "${new_session[@]}"
+    created=1
+
+    target="=$session:0"
+    row_tail="$(
+        tmux_cmd split-window \
+            -v -l 67% -t "$target" -c "$root" -P -F '#{pane_id}'
+    )"
+    tmux_cmd split-window -v -l 50% -t "$row_tail" -c "$root" >/dev/null
+    mapfile -t rows < <(tmux_cmd list-panes -t "$target" -F '#{pane_id}')
+
+    for row in "${rows[@]}"; do
+        column_tail="$(
+            tmux_cmd split-window \
+                -h -l 75% -t "$row" -c "$root" -P -F '#{pane_id}'
+        )"
+        column_tail="$(
+            tmux_cmd split-window \
+                -h -l 67% -t "$column_tail" -c "$root" -P -F '#{pane_id}'
+        )"
+        tmux_cmd split-window \
+            -h -l 50% -t "$column_tail" -c "$root" >/dev/null
+    done
+
+    pane_count="$(tmux_cmd list-panes -t "$target" | wc -l)"
+    if [[ "$pane_count" != "12" ]]; then
+        echo "grid4x3: expected 12 panes, created $pane_count" >&2
+        false
+    fi
+
+    tmux_cmd select-pane -t "$target.0"
+fi
+
+trap - ERR
+
+if [[ "$no_attach" == "1" ]]; then
+    exit 0
+fi
+
+if [[ -n "${TMUX:-}" && -z "$socket" ]]; then
+    exec "$tmux_bin" switch-client -t "=$session"
+fi
+
+exec "$tmux_bin" "${tmux_args[@]}" attach-session -t "=$session"

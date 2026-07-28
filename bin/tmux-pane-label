@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Set, clear, save, and restore persistent tmux pane labels."""
+
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import NoReturn
+
+TMUX = os.environ.get("TMUX_BIN") or shutil.which("tmux")
+LINE_TYPE = "grid_label"
+
+
+def fail(message: str) -> NoReturn:
+    print(f"tmux-pane-label: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def tmux_command(
+    *arguments: str,
+    socket: str | None = None,
+    capture: bool = False,
+    check: bool = True,
+) -> str:
+    if TMUX is None:
+        fail("tmux is required")
+
+    command = [TMUX]
+    if socket:
+        command.extend(["-S", socket])
+    command.extend(arguments)
+    result = subprocess.run(
+        command,
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or f"tmux exited {result.returncode}"
+        fail(detail)
+    return result.stdout.rstrip("\n") if capture else ""
+
+
+def encode(value: str) -> str:
+    return base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii")
+
+
+def decode(value: str) -> str:
+    return base64.urlsafe_b64decode(value.encode("ascii")).decode("utf-8")
+
+
+def current_socket() -> str | None:
+    value = os.environ.get("TMUX", "")
+    return value.split(",", 1)[0] or None
+
+
+def request_save(socket: str) -> None:
+    save_script = tmux_command(
+        "show-options",
+        "-gqv",
+        "@resurrect-save-script-path",
+        socket=socket,
+        capture=True,
+        check=False,
+    )
+    if save_script and os.access(save_script, os.X_OK):
+        environment = os.environ.copy()
+        environment["TMUX"] = f"{socket},0,0"
+        subprocess.Popen(
+            [save_script, "quiet"],
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def clear_label_option(socket: str, pane: str) -> None:
+    pane_index = tmux_command(
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_index}",
+        socket=socket,
+        capture=True,
+    )
+    tmux_command(
+        "set-option",
+        "-pu",
+        "-t",
+        pane,
+        "@pane_label",
+        socket=socket,
+    )
+    tmux_command(
+        "select-pane",
+        "-t",
+        pane,
+        "-T",
+        f"pane-{pane_index}",
+        socket=socket,
+    )
+
+
+def clear_label(socket: str, pane: str) -> None:
+    clear_label_option(socket, pane)
+    tmux_command(
+        "display-message",
+        "-t",
+        pane,
+        "Pane label cleared",
+        socket=socket,
+    )
+    request_save(socket)
+
+
+def clear_all_labels(socket: str, window: str) -> None:
+    rows = tmux_command(
+        "list-panes",
+        "-t",
+        window,
+        "-F",
+        "#{pane_id}\t#{@pane_label}",
+        socket=socket,
+        capture=True,
+    )
+    cleared = 0
+    for row in rows.splitlines():
+        pane, label = row.split("\t", 1)
+        if not label:
+            continue
+        clear_label_option(socket, pane)
+        cleared += 1
+
+    message = (
+        f"Cleared {cleared} pane label{'s' if cleared != 1 else ''}"
+        if cleared
+        else "No pane labels to clear"
+    )
+    tmux_command(
+        "display-message",
+        "-t",
+        window,
+        message,
+        socket=socket,
+    )
+    if cleared:
+        request_save(socket)
+
+
+def set_label(socket: str, pane: str, label: str) -> None:
+    label = label.strip()
+    if any(character in label for character in "\r\n\t"):
+        fail("labels cannot contain tabs or newlines")
+    if len(label) > 80:
+        fail("labels are limited to 80 characters")
+
+    if not label:
+        clear_label(socket, pane)
+        return
+
+    tmux_command(
+        "set-option",
+        "-p",
+        "-t",
+        pane,
+        "@pane_label",
+        label,
+        socket=socket,
+    )
+    tmux_command("select-pane", "-t", pane, "-T", label, socket=socket)
+    tmux_command(
+        "display-message",
+        "-t",
+        pane,
+        f"Pane labeled: {label}",
+        socket=socket,
+    )
+    request_save(socket)
+
+
+def save_labels(state_file: Path) -> None:
+    socket = current_socket()
+    rows = tmux_command(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{window_index}\t#{pane_index}\t#{@pane_label}",
+        socket=socket,
+        capture=True,
+    )
+
+    state_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state_file.parent.chmod(0o700)
+    with state_file.open("a", encoding="utf-8") as output:
+        for row in rows.splitlines():
+            session, window, pane, label = row.split("\t", 3)
+            if label:
+                output.write(
+                    f"{LINE_TYPE}\t{encode(session)}\t{window}\t"
+                    f"{pane}\t{encode(label)}\n"
+                )
+    state_file.chmod(0o600)
+
+
+def restore_labels(state_file: Path) -> None:
+    socket = current_socket()
+    if not state_file.is_file():
+        fail(f"state file does not exist: {state_file}")
+
+    pane_ids: dict[tuple[str, str, str], str] = {}
+    rows = tmux_command(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}",
+        socket=socket,
+        capture=True,
+    )
+    for row in rows.splitlines():
+        session, window, pane, pane_id = row.split("\t", 3)
+        pane_ids[(session, window, pane)] = pane_id
+
+    for line in state_file.read_text(encoding="utf-8").splitlines():
+        fields = line.split("\t")
+        if len(fields) != 5 or fields[0] != LINE_TYPE:
+            continue
+        try:
+            session = decode(fields[1])
+            label = decode(fields[4])
+        except (ValueError, UnicodeDecodeError):
+            continue
+        pane_id = pane_ids.get((session, fields[2], fields[3]))
+        if pane_id:
+            tmux_command(
+                "set-option",
+                "-p",
+                "-t",
+                pane_id,
+                "@pane_label",
+                label,
+                socket=socket,
+            )
+            tmux_command(
+                "select-pane",
+                "-t",
+                pane_id,
+                "-T",
+                label,
+                socket=socket,
+            )
+
+    tmux_command(
+        "set-option",
+        "-g",
+        "@grid4x3_restore_complete",
+        "1",
+        socket=socket,
+    )
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        fail("usage: tmux-pane-label set|clear|clear-all|save|restore ...")
+
+    action = sys.argv[1]
+    if action == "set" and len(sys.argv) == 5:
+        set_label(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif action == "clear" and len(sys.argv) == 4:
+        clear_label(sys.argv[2], sys.argv[3])
+    elif action == "clear-all" and len(sys.argv) == 4:
+        clear_all_labels(sys.argv[2], sys.argv[3])
+    elif action == "save" and len(sys.argv) == 3:
+        save_labels(Path(sys.argv[2]).expanduser())
+    elif action == "restore" and len(sys.argv) == 3:
+        restore_labels(Path(sys.argv[2]).expanduser())
+    else:
+        fail(
+            "usage: tmux-pane-label "
+            "set SOCKET PANE LABEL | clear SOCKET PANE | "
+            "clear-all SOCKET WINDOW | save FILE | restore FILE"
+        )
+
+
+if __name__ == "__main__":
+    main()
