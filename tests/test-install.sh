@@ -11,7 +11,7 @@ mkdir -p "$test_home"
 HOME="$test_home" XDG_CONFIG_HOME="$test_config" \
     "$repo_dir/install.sh" >/dev/null
 
-for command in grid4x3 tmux-pane-label tmux-resurrect-save; do
+for command in grid4x3 grid4x3-agents tmux-pane-label tmux-resurrect-save; do
     cmp "$repo_dir/bin/$command" "$test_home/.local/bin/$command"
     [[ -x "$test_home/.local/bin/$command" ]]
 done

@@ -27,6 +27,7 @@ duplicate.
 - Idempotent session reuse
 - Optional initial canvas sizing
 - Persistent, user-defined pane labels
+- On-demand agent overview and reversible left status sidebar
 - Optional tmux-resurrect and tmux-continuum integration
 - Isolated layout, label, static-analysis, and privacy checks
 
@@ -77,11 +78,29 @@ After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
 | `e` | Name or clear the active pane |
 | `k` | Clear the active pane label |
 | `K` | Clear every label in the current window |
+| `A` | Open the metadata-only agent overview |
+| `S` | Toggle the left agent-status sidebar |
 | Arrow keys | Move between panes |
 | `o` | Move to the next pane |
 
 Labels are stored separately from application-controlled pane titles, so a
 program cannot accidentally replace them.
+
+The agent overview detects common foreground agent commands from tmux metadata
+and labels top-level panes as `OPEN`, `DONE`, or `NEEDS ATTENTION`. It never
+reads pane output, process arguments, prompts, or transcripts. When the local
+`swarm` skill is installed, the view also shows its privacy-minimal
+native-subagent hook state, including role, status, and elapsed time.
+
+The sidebar is off by default. While open it temporarily adds a thirteenth,
+full-height pane on the left without taking focus. Press `Prefix` + `S` again
+to close it. grid4x3 restores the exact saved layout only when the original
+twelve pane IDs still match, so it will not force a stale layout over pane
+changes made while the sidebar was open. The sidebar is desktop-only and
+refuses to open while the window is zoomed. Select a listed agent key to close
+the sidebar, restore the grid, and focus that existing agent pane. Open the
+sidebar from the lead Codex pane and press `a` to restore the grid and open
+Codex's native `/agent` thread switcher.
 
 ## Configuration
 
@@ -94,6 +113,7 @@ The launcher accepts a small set of optional environment variables:
 | `GRID4X3_START_SIZE` | tmux default | Initial canvas, such as `200x60` |
 | `GRID4X3_NO_ATTACH` | `0` | Create or verify the grid without attaching |
 | `GRID4X3_SKIP_RESTORE` | `0` | Skip the optional restore wait |
+| `GRID4X3_AGENT_PANEL_WIDTH` | `20%` | Agent Deck width; accepts 1%-49% or columns |
 
 Example:
 
@@ -129,6 +149,7 @@ cannot restore process memory or live connections.
 ```bash
 ./tests/test-static.sh
 ./tests/test-install.sh
+./tests/test-agents.sh
 ./tests/test-layout.sh
 ./tests/test-privacy.sh
 ```
