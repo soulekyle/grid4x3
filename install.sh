@@ -13,6 +13,7 @@ command -v install >/dev/null 2>&1 || {
 install -d -m 0755 "$bin_dir" "$config_dir"
 install -m 0755 \
     "$repo_dir/bin/grid4x3" \
+    "$repo_dir/bin/grid4x3-agents" \
     "$repo_dir/bin/tmux-pane-label" \
     "$repo_dir/bin/tmux-resurrect-save" \
     "$bin_dir/"

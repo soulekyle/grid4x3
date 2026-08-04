@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Metadata-only agent overview and reversible sidebar for grid4x3."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import termios
+import tty
+import unicodedata
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+FIELD_SEPARATOR = "\x1f"
+TMUX_FIELD_SEPARATOR = r"\037"
+PANEL_OPTION = "@grid4x3_agents_sidebar_pane"
+LAYOUT_OPTION = "@grid4x3_agents_saved_layout"
+PANES_OPTION = "@grid4x3_agents_saved_panes"
+ACTIVE_OPTION = "@grid4x3_agents_saved_active"
+PANEL_MARKER = "@grid4x3_agents_sidebar"
+STATE_OPTIONS = (PANEL_OPTION, LAYOUT_OPTION, PANES_OPTION, ACTIVE_OPTION)
+AGENT_COMMANDS = {
+    "aider",
+    "amp",
+    "claude",
+    "codex",
+    "cursor-agent",
+    "gemini",
+    "goose",
+    "opencode",
+}
+PANE_ID = re.compile(r"^%[0-9]+$")
+WINDOW_ID = re.compile(r"^@[0-9]+$")
+KEYS = "1234567890abcdefghijklmnopqrstuvwxyz"
+
+
+class GridError(RuntimeError):
+    """A safe, user-facing grid status error."""
+
+
+def tmux_binary() -> str:
+    return os.environ.get("TMUX_BIN", "tmux")
+
+
+def validate_target(socket: str, window: str) -> None:
+    if not os.path.isabs(socket):
+        raise GridError("tmux socket must be an absolute path")
+    if not WINDOW_ID.fullmatch(window):
+        raise GridError("tmux window must use its stable @ID")
+
+
+@contextmanager
+def sidebar_lock(socket: str, window: str):
+    override = os.environ.get("GRID4X3_AGENT_LOCK_DIR", "")
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if override:
+        if not override.startswith("/"):
+            raise GridError("GRID4X3_AGENT_LOCK_DIR must be an absolute path")
+        lock_root = Path(override)
+    elif runtime.startswith("/"):
+        lock_root = Path(runtime) / "grid4x3-agents"
+    else:
+        lock_root = Path("/tmp") / f"grid4x3-agents-{os.getuid()}"
+    lock_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(lock_root, 0o700)
+    digest = hashlib.sha256(f"{socket}\0{window}".encode()).hexdigest()[:24]
+    descriptor = os.open(
+        lock_root / f"{digest}.lock",
+        os.O_RDWR | os.O_CREAT,
+        0o600,
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def tmux(
+    socket: str,
+    *arguments: str,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        [tmux_binary(), "-S", socket, *arguments],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if check and result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or "tmux command failed"
+        raise GridError(detail)
+    return result
+
+
+def window_value(socket: str, window: str, expression: str) -> str:
+    return tmux(
+        socket,
+        "display-message",
+        "-p",
+        "-t",
+        window,
+        expression,
+    ).stdout.rstrip("\n")
+
+
+def window_option(socket: str, window: str, option: str) -> str:
+    return tmux(
+        socket,
+        "show-options",
+        "-wqv",
+        "-t",
+        window,
+        option,
+    ).stdout.rstrip("\n")
+
+
+def set_window_option(socket: str, window: str, option: str, value: str) -> None:
+    tmux(socket, "set-option", "-wq", "-t", window, option, value)
+
+
+def clear_window_options(socket: str, window: str) -> None:
+    for option in STATE_OPTIONS:
+        tmux(
+            socket,
+            "set-option",
+            "-wuq",
+            "-t",
+            window,
+            option,
+            check=False,
+        )
+
+
+def pane_records(socket: str, window: str) -> list[dict[str, str]]:
+    fields = (
+        "#{pane_id}",
+        "#{pane_index}",
+        "#{pane_current_command}",
+        "#{pane_active}",
+        "#{pane_dead}",
+        "#{@pane_label}",
+        "#{pane_title}",
+        "#{pane_current_path}",
+        "#{@unread_state}",
+        "#{@unread_bell}",
+        "#{@grid4x3_agent}",
+        "#{@grid4x3_agent_name}",
+        f"#{{{PANEL_MARKER}}}",
+    )
+    output = tmux(
+        socket,
+        "list-panes",
+        "-t",
+        window,
+        "-F",
+        FIELD_SEPARATOR.join(fields),
+    ).stdout
+    names = (
+        "id",
+        "index",
+        "command",
+        "active",
+        "dead",
+        "label",
+        "title",
+        "path",
+        "unread",
+        "bell",
+        "opt_in",
+        "agent_name",
+        "sidebar",
+    )
+    records: list[dict[str, str]] = []
+    for line in output.splitlines():
+        # tmux sanitizes the ASCII unit separator in formatted output as the
+        # printable octal escape ``\037``.
+        values = line.split(TMUX_FIELD_SEPARATOR)
+        if len(values) == len(names):
+            records.append(dict(zip(names, values, strict=True)))
+    return records
+
+
+def pane_ids(socket: str, window: str, exclude: str = "") -> list[str]:
+    identifiers = [
+        record["id"]
+        for record in pane_records(socket, window)
+        if record["id"] != exclude
+    ]
+    return sorted(identifiers, key=lambda value: int(value[1:]))
+
+
+def agent_panes(socket: str, window: str) -> list[dict[str, str]]:
+    agents: list[dict[str, str]] = []
+    own_pane = os.environ.get("TMUX_PANE", "")
+    for record in pane_records(socket, window):
+        command = os.path.basename(record["command"]).lower()
+        if (
+            record["sidebar"] == "1"
+            or record["id"] == own_pane
+            or record["dead"] == "1"
+        ):
+            continue
+        if command not in AGENT_COMMANDS and record["opt_in"] != "1":
+            continue
+
+        if record["unread"] == "failed":
+            state = "NEEDS ATTENTION"
+        elif record["unread"] == "done" or record["bell"] == "1":
+            state = "DONE"
+        else:
+            state = "OPEN"
+
+        title = (
+            record["agent_name"].strip()
+            or record["label"].strip()
+            or record["title"].strip()
+            or command
+        )
+        if " | " in title:
+            title = title.rsplit(" | ", 1)[-1]
+        agents.append(
+            {
+                **record,
+                "command": clean(command or "agent", 20),
+                "state": state,
+                "name": clean(title, 48),
+                "directory": clean(Path(record["path"]).name, 28),
+            }
+        )
+
+    state_order = {"NEEDS ATTENTION": 0, "DONE": 1, "OPEN": 2}
+    agents.sort(
+        key=lambda item: (
+            state_order[item["state"]],
+            int(item["index"]) if item["index"].isdigit() else 999,
+        )
+    )
+    for key, agent in zip(KEYS, agents, strict=False):
+        agent["key"] = key
+    return agents
+
+
+def mission_state_path() -> Path:
+    override = os.environ.get("GRID4X3_MISSION_STATE")
+    if override:
+        return Path(override).expanduser()
+    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    return (
+        codex_home
+        / "skills"
+        / "swarm"
+        / "scripts"
+        / "mission_state.py"
+    )
+
+
+def mission_records() -> list[dict[str, Any]]:
+    fixture = os.environ.get("GRID4X3_MISSION_JSON")
+    try:
+        if fixture:
+            payload = json.loads(Path(fixture).read_text(encoding="utf-8"))
+        else:
+            script = mission_state_path()
+            if not script.is_file():
+                return []
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "dashboard",
+                    "--json",
+                    "--limit",
+                    "1",
+                ],
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            if result.returncode:
+                return []
+            payload = json.loads(result.stdout)
+    except (OSError, ValueError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        return []
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)][:1]
+
+
+def clean(value: object, limit: int = 48) -> str:
+    text = "".join(
+        character
+        if not unicodedata.category(character).startswith("C")
+        else " "
+        for character in str(value or "")
+    )
+    return " ".join(text.split())[:limit]
+
+
+def timestamp(value: object) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def now() -> datetime:
+    override = timestamp(os.environ.get("GRID4X3_AGENT_NOW"))
+    return override or datetime.now(timezone.utc)
+
+
+def elapsed(agent: dict[str, Any]) -> str:
+    started = timestamp(agent.get("started_at"))
+    if not started:
+        return "--"
+    stopped = timestamp(agent.get("stopped_at"))
+    seconds = max(0, int(((stopped or now()) - started).total_seconds()))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m{seconds:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 100:
+        return f"{hours}h{minutes:02d}m"
+    return f"{hours // 24}d{hours % 24:02d}h"
+
+
+def render_overview(socket: str, window: str, compact: bool = False) -> str:
+    agents = agent_panes(socket, window)
+    missions = mission_records()
+    counts = {
+        state: sum(agent["state"] == state for agent in agents)
+        for state in ("OPEN", "DONE", "NEEDS ATTENTION")
+    }
+    lines: list[str] = []
+
+    if compact:
+        lines.append(f"AGENTS  {len(agents)} open processes")
+    else:
+        lines.extend(
+            [
+                "grid4x3 Agent Overview",
+                "Metadata only — OPEN means the agent process is present",
+                "",
+                (
+                    f"Pane agents: {counts['OPEN']} open, {counts['DONE']} done, "
+                    f"{counts['NEEDS ATTENTION']} need attention"
+                ),
+            ]
+        )
+
+    if not agents:
+        lines.append("  No agent processes in this window.")
+    for agent in agents:
+        focus = "*" if agent["active"] == "1" else " "
+        state = agent["state"]
+        if compact:
+            state = {"NEEDS ATTENTION": "ATTN", "DONE": "DONE", "OPEN": "OPEN"}[
+                state
+            ]
+            lines.append(
+                f"{focus}{agent['key']} {state:<4} p{agent['index']:<2} "
+                f"{agent['name'][:20]}"
+            )
+        else:
+            lines.append(
+                f"  {focus}[{agent['key']}] {state:<15} "
+                f"p{agent['index']:<2} {agent['name']:<32} "
+                f"{agent['command']} · {agent['directory']}"
+            )
+
+    if missions:
+        mission = missions[0]
+        mission_agents = [
+            item
+            for item in (mission.get("agents") or {}).values()
+            if isinstance(item, dict)
+        ]
+        running = [
+            item for item in mission_agents if item.get("status") == "running"
+        ]
+        done = [item for item in mission_agents if item.get("status") == "done"]
+        updated = clean(mission.get("updated_at"), 25)
+        if compact:
+            lines.extend(
+                [
+                    "",
+                    f"MISSION  {len(running)} run / {len(done)} done",
+                    clean(mission.get("label") or "Unlabeled mission", 30),
+                ]
+            )
+            for item in running[:8]:
+                lines.append(
+                    f"  RUN  {clean(item.get('role') or 'agent', 14):<14} "
+                    f"{clean(item.get('agent_id'), 8)} {elapsed(item):>6}"
+                )
+            for item in done[:4]:
+                lines.append(
+                    f"  DONE {clean(item.get('role') or 'agent', 14):<14} "
+                    f"{clean(item.get('agent_id'), 8)} {elapsed(item):>6}"
+                )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "Native subagents (best-effort local hook state)",
+                    (
+                        f"  {clean(mission.get('label') or 'Unlabeled mission')}  "
+                        f"· {len(running)} running, {len(done)} done · {updated}"
+                    ),
+                ]
+            )
+            for item in sorted(
+                mission_agents,
+                key=lambda value: value.get("status") != "running",
+            ):
+                marker = "RUN" if item.get("status") == "running" else "DONE"
+                lines.append(
+                    f"    {marker:<4} "
+                    f"{clean(item.get('role') or 'agent', 18):<18} "
+                    f"{clean(item.get('agent_id'), 8)}  {elapsed(item):>6}"
+                )
+
+    if compact:
+        lines.extend(["", "a /agent · q close · listed key jumps"])
+    else:
+        lines.extend(
+            [
+                "",
+                "Keys: listed key jumps · q/Esc closes · refreshes every 2s",
+                "tmux: Prefix+q pane IDs · w tree · z zoom · u next DONE/FAILED",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def jump_to_agent(socket: str, pane: str) -> None:
+    if not PANE_ID.fullmatch(pane):
+        raise GridError("invalid pane target")
+    tmux(socket, "select-pane", "-t", pane)
+
+
+def schedule_action(socket: str, *arguments: str) -> None:
+    command = shlex.join([str(Path(__file__).resolve()), *arguments])
+    tmux(socket, "run-shell", "-b", command, check=False)
+
+
+def native_lead_pane(socket: str, window: str) -> str:
+    pane = window_option(socket, window, ACTIVE_OPTION)
+    if not PANE_ID.fullmatch(pane):
+        raise GridError("open Agent Deck from the lead Codex pane to use /agent")
+    record = next(
+        (item for item in pane_records(socket, window) if item["id"] == pane),
+        None,
+    )
+    command = os.path.basename((record or {}).get("command", "")).lower()
+    if not command.startswith("codex"):
+        raise GridError("open Agent Deck from the lead Codex pane to use /agent")
+    return pane
+
+
+def interactive_view(socket: str, window: str, compact: bool) -> int:
+    once = os.environ.get("GRID4X3_AGENTS_ONCE") == "1"
+    if once or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(render_overview(socket, window, compact))
+        return 0
+
+    descriptor = sys.stdin.fileno()
+    original_terminal = termios.tcgetattr(descriptor)
+    tty.setcbreak(descriptor)
+    try:
+        while True:
+            sys.stdout.write("\033[H\033[2J")
+            sys.stdout.write(render_overview(socket, window, compact))
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            ready, _, _ = select.select([sys.stdin], [], [], 2.0)
+            if not ready:
+                continue
+            key = os.read(descriptor, 1).decode("utf-8", "ignore")
+            if key in {"q", "\x1b", "\x03"}:
+                if compact:
+                    schedule_action(socket, "close-sidebar", socket, window)
+                return 0
+            if compact and key == "a":
+                try:
+                    native_lead_pane(socket, window)
+                except GridError as error:
+                    display_notice(socket, window, str(error))
+                    continue
+                schedule_action(socket, "open-native", socket, window)
+                return 0
+            targets = {
+                agent["key"]: agent["id"] for agent in agent_panes(socket, window)
+            }
+            if key in targets:
+                if compact:
+                    schedule_action(
+                        socket,
+                        "activate-pane",
+                        socket,
+                        window,
+                        targets[key],
+                    )
+                else:
+                    jump_to_agent(socket, targets[key])
+                return 0
+    finally:
+        termios.tcsetattr(descriptor, termios.TCSADRAIN, original_terminal)
+
+
+def saved_state(socket: str, window: str) -> dict[str, str]:
+    return {
+        "panel": window_option(socket, window, PANEL_OPTION),
+        "layout": window_option(socket, window, LAYOUT_OPTION),
+        "panes": window_option(socket, window, PANES_OPTION),
+        "active": window_option(socket, window, ACTIVE_OPTION),
+    }
+
+
+def display_notice(socket: str, window: str, message: str) -> None:
+    tmux(
+        socket,
+        "display-message",
+        "-d",
+        "5000",
+        "-t",
+        window,
+        message,
+        check=False,
+    )
+
+
+def close_sidebar(socket: str, window: str) -> int:
+    state = saved_state(socket, window)
+    panel = state["panel"]
+    saved_ids = [item for item in state["panes"].split(",") if item]
+    if not panel or not PANE_ID.fullmatch(panel) or not saved_ids:
+        raise GridError("no managed agent sidebar is open")
+
+    records = pane_records(socket, window)
+    current_ids = [record["id"] for record in records]
+    panel_record = next((record for record in records if record["id"] == panel), None)
+    remaining_ids = sorted(
+        (identifier for identifier in current_ids if identifier != panel),
+        key=lambda value: int(value[1:]),
+    )
+    expected_ids = sorted(saved_ids, key=lambda value: int(value[1:]))
+
+    if panel_record and panel_record["sidebar"] != "1":
+        raise GridError("refusing to close an unmarked pane")
+
+    if panel_record:
+        tmux(socket, "kill-pane", "-t", panel)
+
+    if remaining_ids != expected_ids:
+        clear_window_options(socket, window)
+        display_notice(
+            socket,
+            window,
+            "Agent sidebar closed; layout changed, so saved layout was not forced",
+        )
+        raise GridError("pane set changed while sidebar was open; layout not restored")
+
+    if state["layout"]:
+        tmux(socket, "select-layout", "-t", window, state["layout"])
+    if PANE_ID.fullmatch(state["active"]) and state["active"] in expected_ids:
+        tmux(socket, "select-pane", "-t", state["active"])
+    clear_window_options(socket, window)
+    display_notice(socket, window, "Agent sidebar closed; 12-pane layout restored")
+    return 0
+
+
+def activate_pane(socket: str, window: str, pane: str) -> int:
+    if not PANE_ID.fullmatch(pane):
+        raise GridError("invalid pane target")
+    saved_ids = [
+        item
+        for item in window_option(socket, window, PANES_OPTION).split(",")
+        if item
+    ]
+    if pane not in saved_ids:
+        raise GridError("pane is not part of the saved grid")
+    close_sidebar(socket, window)
+    jump_to_agent(socket, pane)
+    return 0
+
+
+def open_native_agent_overlay(socket: str, window: str) -> int:
+    pane = native_lead_pane(socket, window)
+    close_sidebar(socket, window)
+    tmux(socket, "send-keys", "-t", pane, "-l", "/agent")
+    tmux(socket, "send-keys", "-t", pane, "Enter")
+    jump_to_agent(socket, pane)
+    return 0
+
+
+def open_sidebar(socket: str, window: str) -> int:
+    if window_option(socket, window, "@grid4x3_view_mode") == "phone":
+        raise GridError("agent sidebar is desktop-only; leave phone mode first")
+    if window_value(socket, window, "#{window_zoomed_flag}") == "1":
+        raise GridError("unzoom the pane before opening the agent sidebar")
+
+    records = pane_records(socket, window)
+    if any(record["sidebar"] == "1" for record in records):
+        raise GridError("a marked agent sidebar already exists without valid state")
+    if len(records) != 12:
+        raise GridError(f"agent sidebar requires exactly 12 panes; found {len(records)}")
+
+    layout = window_value(socket, window, "#{window_layout}")
+    active = window_value(socket, window, "#{pane_id}")
+    original_ids = pane_ids(socket, window)
+    width = os.environ.get("GRID4X3_AGENT_PANEL_WIDTH", "20%")
+    if not re.fullmatch(r"(?:[1-9]|[1-4][0-9])%|[1-9][0-9]*", width):
+        raise GridError("GRID4X3_AGENT_PANEL_WIDTH must be columns or 1%-49%")
+
+    set_window_option(socket, window, LAYOUT_OPTION, layout)
+    set_window_option(socket, window, PANES_OPTION, ",".join(original_ids))
+    set_window_option(socket, window, ACTIVE_OPTION, active)
+
+    command = shlex.join(
+        [str(Path(__file__).resolve()), "watch", socket, window]
+    )
+    panel = ""
+    try:
+        result = tmux(
+            socket,
+            "split-window",
+            "-h",
+            "-b",
+            "-f",
+            "-d",
+            "-l",
+            width,
+            "-t",
+            window,
+            "-P",
+            "-F",
+            "#{pane_id}",
+            command,
+        )
+        panel = result.stdout.strip()
+        if not PANE_ID.fullmatch(panel):
+            raise GridError("tmux did not return a valid sidebar pane")
+        tmux(socket, "set-option", "-pq", "-t", panel, PANEL_MARKER, "1")
+        set_window_option(socket, window, PANEL_OPTION, panel)
+    except Exception:
+        if PANE_ID.fullmatch(panel):
+            tmux(socket, "kill-pane", "-t", panel, check=False)
+        if pane_ids(socket, window) == original_ids:
+            tmux(socket, "select-layout", "-t", window, layout, check=False)
+            tmux(socket, "select-pane", "-t", active, check=False)
+        clear_window_options(socket, window)
+        raise
+
+    if len(pane_ids(socket, window)) != 13:
+        try:
+            close_sidebar(socket, window)
+        finally:
+            raise GridError("sidebar did not create the expected thirteenth pane")
+
+    display_notice(
+        socket,
+        window,
+        "Agent sidebar open on the left; Prefix+S closes and restores the grid",
+    )
+    return 0
+
+
+def toggle_sidebar(socket: str, window: str) -> int:
+    state = saved_state(socket, window)
+    if state["panel"]:
+        return close_sidebar(socket, window)
+    if any(state.values()):
+        clear_window_options(socket, window)
+        raise GridError("cleared incomplete stale sidebar state; retry to open")
+    return open_sidebar(socket, window)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Show metadata-only grid4x3 agent status."
+    )
+    parser.add_argument(
+        "action",
+        choices=(
+            "overview",
+            "snapshot",
+            "watch",
+            "toggle-sidebar",
+            "close-sidebar",
+            "activate-pane",
+            "open-native",
+        ),
+    )
+    parser.add_argument("socket")
+    parser.add_argument("window")
+    parser.add_argument("pane", nargs="?")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    validate_target(args.socket, args.window)
+    if args.action == "overview":
+        return interactive_view(args.socket, args.window, compact=False)
+    if args.action == "snapshot":
+        print(render_overview(args.socket, args.window, compact=False))
+        return 0
+    if args.action == "watch":
+        return interactive_view(args.socket, args.window, compact=True)
+    with sidebar_lock(args.socket, args.window):
+        if args.action == "toggle-sidebar":
+            return toggle_sidebar(args.socket, args.window)
+        if args.action == "close-sidebar":
+            return close_sidebar(args.socket, args.window)
+        if args.action == "activate-pane":
+            return activate_pane(args.socket, args.window, args.pane or "")
+        return open_native_agent_overlay(args.socket, args.window)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (GridError, OSError) as error:
+        print(f"grid4x3-agents: {error}", file=sys.stderr)
+        raise SystemExit(2) from error
