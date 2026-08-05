@@ -33,8 +33,19 @@ remotes.
 3. Preserve unrelated work and stage explicit paths; never use `git add -A`.
 4. Test only with disposable homes and tmux sockets. Never point public tests
    at the user's live tmux server or personal configuration.
-5. Publish through a PR. After merge, fetch and fast-forward the canonical
-   checkout and confirm it matches `origin/main`.
+5. Publish through a PR. Carry the PR through its required gates and merge it,
+   then fetch and fast-forward the canonical checkout and confirm it matches
+   `origin/main`.
+
+## GitHub lifecycle
+
+- A request to publish, make, open, or submit a PR—or to merge work to Git—is
+  an end-to-end request. Codex should push, open a ready-for-review PR, monitor
+  and repair its gates, merge it, and verify both GitHub and local `main`.
+- Stop before merge only when the user explicitly requests a draft or says not
+  to merge, or when a genuine required external gate cannot be satisfied.
+- Do not push directly to the default branch unless the user explicitly asks
+  for that different workflow.
 
 ## Required verification
 
