@@ -29,7 +29,7 @@ duplicate.
 - Persistent, user-defined pane labels
 - On-demand agent overview and reversible left status sidebar
 - Optional tmux-resurrect and tmux-continuum integration
-- Isolated layout, label, static-analysis, and privacy checks
+- Isolated install, layout, label, agent, static-analysis, and privacy checks
 
 The repository has no host inventory, project names, terminal output, saved
 sessions, shell history, remote-access setup, credentials, analytics, or
@@ -39,7 +39,7 @@ telemetry.
 
 - tmux 3.2 or newer
 - Bash 4.3 or newer
-- Python 3.10 or newer for persistent labels
+- Python 3.10 or newer for pane labels and agent views
 
 ## Install
 
@@ -65,9 +65,14 @@ Start the grid from any directory:
 grid4x3
 ```
 
-The installer copies three commands into `~/.local/bin` and configuration
-fragments into `~/.config/tmux`. It does not edit shell files, edit
-`~/.tmux.conf`, download plugins, or send data anywhere.
+The installer copies `grid4x3`, `grid4x3-agents`, `tmux-pane-label`, and
+`tmux-resurrect-save` into `~/.local/bin`, plus configuration fragments into
+`~/.config/tmux`. It does not edit shell files, edit `~/.tmux.conf`, download
+plugins, or send data anywhere.
+
+grid4x3 does not configure terminal-emulator themes, cursors, fonts, window
+padding, shell prompts, or Codex preferences. The included tmux fragment
+controls only the layout and internal pane borders.
 
 ## Shortcuts
 
@@ -108,6 +113,7 @@ The launcher accepts a small set of optional environment variables:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `GRID4X3_SOCKET` | tmux default | Use a specific tmux socket |
 | `GRID4X3_SESSION` | `grid4x3` | Session name |
 | `GRID4X3_ROOT` | current directory | Starting directory for every pane |
 | `GRID4X3_START_SIZE` | tmux default | Initial canvas, such as `200x60` |
@@ -154,9 +160,9 @@ cannot restore process memory or live connections.
 ./tests/test-privacy.sh
 ```
 
-The install test uses a temporary home directory. The layout test uses a
-disposable tmux socket and removes it when complete. Neither test touches
-existing user configuration or an existing tmux server.
+The install test uses a temporary home directory. The agent and layout tests
+use disposable tmux sockets and remove them when complete. These tests do not
+touch existing user configuration or an existing tmux server.
 
 ## Privacy model
 
