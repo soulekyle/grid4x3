@@ -60,18 +60,43 @@ pane_id="$(tmux -S "$socket" list-panes -t "$target" -F '#{pane_id}' | head -n 1
     tmux -S "$socket" show-options -pqv -t "$pane_id" @pane_label
 )" == "example" ]]
 
+TMUX_BIN=tmux \
+    "$repo_dir/bin/grid4x3-project-border" \
+    pane \
+    "$socket" \
+    "$pane_id" \
+    colour33
+[[ "$(
+    tmux -S "$socket" show-options -pqv -t "$pane_id" \
+        @project_border_colour
+)" == "colour33" ]]
+
 TMUX="$socket,0,0" "$repo_dir/bin/tmux-pane-label" save "$state_file"
 [[ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$test_dir/state")" == "700" ]]
 [[ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$state_file")" == "600" ]]
 
 "$repo_dir/bin/tmux-pane-label" clear "$socket" "$pane_id"
+TMUX_BIN=tmux \
+    "$repo_dir/bin/grid4x3-project-border" \
+    pane \
+    "$socket" \
+    "$pane_id" \
+    clear
 [[ -z "$(
     tmux -S "$socket" show-options -pqv -t "$pane_id" @pane_label
+)" ]]
+[[ -z "$(
+    tmux -S "$socket" show-options -pqv -t "$pane_id" \
+        @project_border_colour
 )" ]]
 
 TMUX="$socket,0,0" "$repo_dir/bin/tmux-pane-label" restore "$state_file"
 [[ "$(
     tmux -S "$socket" show-options -pqv -t "$pane_id" @pane_label
 )" == "example" ]]
+[[ "$(
+    tmux -S "$socket" show-options -pqv -t "$pane_id" \
+        @project_border_colour
+)" == "colour33" ]]
 
-printf 'PASS layout: panes=12 columns=4 rows=3 labels=restored\n'
+printf 'PASS layout: panes=12 columns=4 rows=3 labels-and-borders=restored\n'

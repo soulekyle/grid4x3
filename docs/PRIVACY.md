@@ -30,11 +30,15 @@ included configuration.
 Working directories and pane labels may still be present in local persistence
 snapshots. Treat those snapshots as private runtime data and never commit them.
 
+Completion markers store only `done` or `failed` as in-memory tmux options.
+The optional prompt integration does not record commands, output, paths, or
+prompt text, and no included helper sends notifications over the network.
+
 ## Public release checklist
 
 Before publishing a revision:
 
-1. Run all four test scripts.
+1. Run the complete test list in the README.
 2. Inspect the complete staged diff.
 3. Inspect the commit author name and email.
 4. Scan tracked files and the full Git history for secrets and identifiers.

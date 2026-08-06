@@ -6,9 +6,14 @@ repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 shellcheck \
     "$repo_dir/install.sh" \
     "$repo_dir/bin/grid4x3" \
+    "$repo_dir/bin/grid4x3-menu" \
+    "$repo_dir/bin/grid4x3-project-menu" \
     "$repo_dir/bin/tmux-resurrect-save" \
+    "$repo_dir/bin/tmux-status-autohide" \
+    "$repo_dir/shell/grid4x3-notify.bash" \
     "$repo_dir/tests/test-install.sh" \
     "$repo_dir/tests/test-agents.sh" \
+    "$repo_dir/tests/test-pane-bell.sh" \
     "$repo_dir/tests/test-layout.sh" \
     "$repo_dir/tests/test-static.sh" \
     "$repo_dir/tests/test-privacy.sh"
@@ -31,13 +36,67 @@ path = pathlib.Path(sys.argv[1])
 ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 PY
 
+python3 - \
+    "$repo_dir/bin/grid4x3-project-border" \
+    "$repo_dir/bin/tmux-completion-notify" \
+    "$repo_dir/tests/test-completion-notify.py" <<'PY'
+import ast
+import pathlib
+import sys
+
+for argument in sys.argv[1:]:
+    path = pathlib.Path(argument)
+    ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+PY
+
+perl -c "$repo_dir/bin/tmux-pane-bell" >/dev/null
+
 tmux -f /dev/null -L "grid4x3-config-$$" new-session -d -s config-check
 trap 'tmux -L "grid4x3-config-$$" kill-server >/dev/null 2>&1 || true' EXIT
+tmux -L "grid4x3-config-$$" set-option -g @grid4x3-bin "$repo_dir/bin"
 tmux -L "grid4x3-config-$$" source-file "$repo_dir/tmux/grid4x3.conf"
 
 tmux -L "grid4x3-config-$$" list-keys -T prefix A |
     grep -Fq 'grid4x3-agents overview'
 tmux -L "grid4x3-config-$$" list-keys -T prefix S |
     grep -Fq 'grid4x3-agents toggle-sidebar'
+tmux -L "grid4x3-config-$$" list-keys -T prefix h |
+    grep -Fq 'grid4x3-menu'
+tmux -L "grid4x3-config-$$" list-keys -T prefix C-b |
+    grep -Fq 'grid4x3-project-menu'
+tmux -L "grid4x3-config-$$" list-keys -T prefix u |
+    grep -Fq 'tmux-pane-bell next'
+[[ "$(
+    tmux -L "grid4x3-config-$$" show-options -qv -t config-check status
+)" == "off" ]]
 
-printf 'PASS static: shellcheck python tmux-config\n'
+socket_path="$(
+    tmux -L "grid4x3-config-$$" display-message -p '#{socket_path}'
+)"
+window_id="$(
+    tmux -L "grid4x3-config-$$" display-message -p '#{window_id}'
+)"
+pane_id="$(
+    tmux -L "grid4x3-config-$$" display-message -p '#{pane_id}'
+)"
+GRID4X3_MENU_DRY_RUN=1 \
+    "$repo_dir/bin/grid4x3-menu" \
+    /dev/ttys999 \
+    "$socket_path" \
+    "$window_id" \
+    "$pane_id" |
+    grep -Fq 'grid4x3-project-menu'
+GRID4X3_MENU_DRY_RUN=1 \
+    "$repo_dir/bin/grid4x3-project-menu" \
+    /dev/ttys999 \
+    "$socket_path" \
+    "$pane_id" |
+    grep -Fq 'colour33'
+
+tmux -L "grid4x3-config-$$" set-option -g status on
+"$repo_dir/bin/tmux-status-autohide" "$socket_path" config-check
+[[ "$(
+    tmux -L "grid4x3-config-$$" show-options -qv -t config-check status
+)" == "off" ]]
+
+printf 'PASS static: shellcheck python perl tmux-config\n'

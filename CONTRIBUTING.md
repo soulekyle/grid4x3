@@ -8,7 +8,10 @@ Before opening a change:
 ```bash
 ./tests/test-static.sh
 ./tests/test-install.sh
+./tests/test-agents.sh
 ./tests/test-layout.sh
+./tests/test-pane-bell.sh
+python3 ./tests/test-completion-notify.py
 ./tests/test-privacy.sh
 ```
 

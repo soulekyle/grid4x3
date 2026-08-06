@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target_client="${1:-}"
+socket="${2:-}"
+target_pane="${3:-}"
+dry_run="${GRID4X3_MENU_DRY_RUN:-0}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+border_helper="${GRID4X3_PROJECT_BORDER_HELPER:-$script_dir/grid4x3-project-border}"
+
+fail() {
+    echo "grid4x3-project-menu: $*" >&2
+    exit 2
+}
+
+[[ "$socket" == /* ]] || fail "missing or invalid tmux socket"
+[[ "$target_pane" == %* ]] || fail "missing or invalid tmux pane"
+tmux -S "$socket" has-session -t "$target_pane" 2>/dev/null ||
+    fail "tmux target does not exist: $target_pane"
+[[ -x "$border_helper" ]] || fail "project-border helper is unavailable"
+
+if [[ "$dry_run" != "1" ]]; then
+    [[ "$target_client" == /dev/* ]] ||
+        fail "missing or invalid tmux client"
+fi
+
+menu=(
+    display-menu
+    -c "$target_client"
+    -T "#[align=centre]Project border — lowercase pane / UPPERCASE row"
+    "#[fg=colour33]Blue pane#[default]" b
+    "run-shell -b \"$border_helper pane \\\"$socket\\\" \\\"$target_pane\\\" colour33\""
+    "#[fg=colour70]Green pane#[default]" g
+    "run-shell -b \"$border_helper pane \\\"$socket\\\" \\\"$target_pane\\\" colour70\""
+    "#[fg=colour208]Orange pane#[default]" o
+    "run-shell -b \"$border_helper pane \\\"$socket\\\" \\\"$target_pane\\\" colour208\""
+    "#[fg=colour141]Purple pane#[default]" p
+    "run-shell -b \"$border_helper pane \\\"$socket\\\" \\\"$target_pane\\\" colour141\""
+    "#[fg=colour37]Teal pane#[default]" t
+    "run-shell -b \"$border_helper pane \\\"$socket\\\" \\\"$target_pane\\\" colour37\""
+    "#[fg=colour178]Gold pane#[default]" y
+    "run-shell -b \"$border_helper pane \\\"$socket\\\" \\\"$target_pane\\\" colour178\""
+    "" "" ""
+    "#[fg=colour33]Blue row#[default]" B
+    "run-shell -b \"$border_helper row \\\"$socket\\\" \\\"$target_pane\\\" colour33\""
+    "#[fg=colour70]Green row#[default]" G
+    "run-shell -b \"$border_helper row \\\"$socket\\\" \\\"$target_pane\\\" colour70\""
+    "#[fg=colour208]Orange row#[default]" O
+    "run-shell -b \"$border_helper row \\\"$socket\\\" \\\"$target_pane\\\" colour208\""
+    "#[fg=colour141]Purple row#[default]" P
+    "run-shell -b \"$border_helper row \\\"$socket\\\" \\\"$target_pane\\\" colour141\""
+    "#[fg=colour37]Teal row#[default]" T
+    "run-shell -b \"$border_helper row \\\"$socket\\\" \\\"$target_pane\\\" colour37\""
+    "#[fg=colour178]Gold row#[default]" Y
+    "run-shell -b \"$border_helper row \\\"$socket\\\" \\\"$target_pane\\\" colour178\""
+    "" "" ""
+    "#[fg=colour244]Clear pane to gray#[default]" x
+    "run-shell -b \"$border_helper pane \\\"$socket\\\" \\\"$target_pane\\\" clear\""
+    "#[fg=colour244]Clear row to gray#[default]" X
+    "run-shell -b \"$border_helper row \\\"$socket\\\" \\\"$target_pane\\\" clear\""
+)
+
+if [[ "$dry_run" == "1" ]]; then
+    printf '%q ' tmux -S "$socket" "${menu[@]}"
+    printf '\n'
+    exit 0
+fi
+
+tmux -S "$socket" "${menu[@]}"

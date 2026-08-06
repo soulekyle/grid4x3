@@ -15,6 +15,28 @@ if [[ ! -x "$plugin_save" ]]; then
     exit 1
 fi
 
+# Tmux Resurrect names checkpoints with one-second resolution. Serialize saves
+# and wait out an occupied timestamp so rapid label or border changes cannot
+# leave the `last` link pointing at a checkpoint the plugin removed.
+runtime_dir="${XDG_RUNTIME_DIR:-/tmp}"
+save_lock="$runtime_dir/tmux-resurrect-save-${UID}.lock"
+exec 9>"$save_lock"
+flock -x 9
+
+resurrect_dir="$(tmux show-options -gqv @resurrect-dir)"
+if [[ -z "$resurrect_dir" ]]; then
+    if [[ -d "$HOME/.tmux/resurrect" ]]; then
+        resurrect_dir="$HOME/.tmux/resurrect"
+    else
+        resurrect_dir="${XDG_DATA_HOME:-$HOME/.local/share}/tmux/resurrect"
+    fi
+fi
+resurrect_dir="${resurrect_dir/#\~/$HOME}"
+last_target="$(readlink "$resurrect_dir/last" 2>/dev/null || true)"
+while [[ "$last_target" == "tmux_resurrect_$(date +%Y%m%dT%H%M%S).txt" ]]; do
+    sleep 0.05
+done
+
 # tmux-resurrect collapses adjacent tab delimiters while parsing snapshots.
 # Give only empty titles a deterministic fallback before serialization.
 while IFS=$'\t' read -r pane_id pane_index marked_title; do
