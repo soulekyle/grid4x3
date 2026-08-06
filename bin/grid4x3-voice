@@ -28,6 +28,7 @@ SAMPLE_RATE = 16_000
 SAMPLE_WIDTH = 2
 FRAME_MILLISECONDS = 20
 FRAME_BYTES = SAMPLE_RATE * SAMPLE_WIDTH * FRAME_MILLISECONDS // 1000
+START_WINDOW_SECONDS = 0.4
 DEFAULT_AGENT_COMMANDS = {"aider", "claude", "codex", "gemini", "opencode"}
 NUMBER_WORDS = {
     "one": 1,
@@ -407,6 +408,20 @@ def frame_rms(frame: bytes) -> int:
     return math.isqrt(sum(sample * sample for sample in samples) // len(samples))
 
 
+def should_start_speech(
+    elapsed: float,
+    recent_voice: list[bool],
+    start_grace: float,
+    required_voice_frames: int,
+) -> bool:
+    """Reject shortcut noise and require a sustained voice-like signal."""
+    return (
+        elapsed >= start_grace
+        and len(recent_voice) >= required_voice_frames
+        and sum(recent_voice) >= required_voice_frames
+    )
+
+
 def stop_process(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is not None:
         return
@@ -424,16 +439,27 @@ def capture_audio() -> tuple[Path, Path]:
         raise VoiceError("FFmpeg is required for microphone capture")
     source = os.environ.get("GRID4X3_VOICE_AUDIO_SOURCE", "default")
     try:
+        start_grace = float(os.environ.get("GRID4X3_VOICE_START_GRACE", "0.6"))
         start_timeout = float(os.environ.get("GRID4X3_VOICE_START_TIMEOUT", "8"))
         max_seconds = float(os.environ.get("GRID4X3_VOICE_MAX_SECONDS", "45"))
         silence_seconds = float(
             os.environ.get("GRID4X3_VOICE_END_SILENCE", "0.8")
         )
+        minimum_speech_seconds = float(
+            os.environ.get("GRID4X3_VOICE_MIN_SPEECH", "0.18")
+        )
         threshold_override = os.environ.get("GRID4X3_VOICE_RMS_THRESHOLD")
         threshold = int(threshold_override) if threshold_override else None
     except ValueError as error:
         raise VoiceError("invalid numeric microphone configuration") from error
-    if start_timeout <= 0 or max_seconds <= start_timeout or silence_seconds <= 0:
+    if (
+        start_grace < 0
+        or start_timeout <= 0
+        or max_seconds <= start_grace + start_timeout
+        or silence_seconds <= 0
+        or minimum_speech_seconds <= 0
+        or minimum_speech_seconds > START_WINDOW_SECONDS
+    ):
         raise VoiceError("invalid microphone timing configuration")
     if threshold is not None and threshold <= 0:
         raise VoiceError("microphone RMS threshold must be positive")
@@ -470,16 +496,25 @@ def capture_audio() -> tuple[Path, Path]:
     heard_speech = False
     voiced_frames = 0
     silent_frames = 0
+    start_window_frames = max(
+        1, int(START_WINDOW_SECONDS * 1000 / FRAME_MILLISECONDS)
+    )
+    required_start_frames = max(
+        1, int(minimum_speech_seconds * 1000 / FRAME_MILLISECONDS)
+    )
+    minimum_voice_frames = max(10, required_start_frames)
     end_silence_frames = max(1, int(silence_seconds * 1000 / FRAME_MILLISECONDS))
     started_at = time.monotonic()
+    start_deadline = start_grace + start_timeout
 
     try:
         while time.monotonic() - started_at < max_seconds:
+            elapsed = time.monotonic() - started_at
             readable, _, _ = select.select([process.stdout], [], [], 0.5)
             if not readable:
                 if process.poll() is not None:
                     break
-                if not heard_speech and time.monotonic() - started_at >= start_timeout:
+                if not heard_speech and elapsed >= start_deadline:
                     raise VoiceError(
                         "no speech was detected before the listening timeout"
                     )
@@ -496,25 +531,38 @@ def capture_audio() -> tuple[Path, Path]:
                 active_threshold = max(250, min(1800, baseline * 3 + 100))
             else:
                 active_threshold = threshold
-            recent_voice.append(level >= active_threshold)
-            recent_voice = recent_voice[-5:]
+            elapsed = time.monotonic() - started_at
+            if elapsed < start_grace:
+                recent_voice.clear()
+            else:
+                recent_voice.append(level >= active_threshold)
+                recent_voice = recent_voice[-start_window_frames:]
 
-            if not heard_speech and sum(recent_voice) >= 3:
+            if not heard_speech and should_start_speech(
+                elapsed,
+                recent_voice,
+                start_grace,
+                required_start_frames,
+            ):
                 heard_speech = True
+                voiced_frames = sum(recent_voice)
             if heard_speech:
                 if level >= active_threshold:
                     voiced_frames += 1
                     silent_frames = 0
                 else:
                     silent_frames += 1
-                if voiced_frames >= 10 and silent_frames >= end_silence_frames:
+                if (
+                    voiced_frames >= minimum_voice_frames
+                    and silent_frames >= end_silence_frames
+                ):
                     break
-            elif time.monotonic() - started_at >= start_timeout:
+            elif elapsed >= start_deadline:
                 raise VoiceError("no speech was detected before the listening timeout")
     finally:
         stop_process(process)
 
-    if not heard_speech or voiced_frames < 10:
+    if not heard_speech or voiced_frames < minimum_voice_frames:
         details = process.stderr.read().decode("utf-8", errors="replace").strip()
         if details:
             raise VoiceError(f"microphone capture failed: {details.splitlines()[-1]}")
@@ -835,7 +883,10 @@ def listen(socket_name: str, window: str) -> None:
             transcript = os.environ["GRID4X3_VOICE_TEST_TRANSCRIPT"]
         else:
             load_config()
-            print("Listening… speak after the shortcut. Ctrl+C cancels.", flush=True)
+            print(
+                "Listening… start speaking when this appears. Ctrl+C cancels.",
+                flush=True,
+            )
             private_dir, audio_path = capture_audio()
             transcript = transcribe_audio(audio_path)
         print(f"Heard: {transcript}", flush=True)
@@ -932,7 +983,7 @@ def main() -> None:
     except VoiceError as error:
         if getattr(arguments, "action", "") == "listen":
             print(f"grid4x3-voice: {error}", file=sys.stderr, flush=True)
-            time.sleep(float(os.environ.get("GRID4X3_VOICE_RECEIPT_SECONDS", "1.2")))
+            time.sleep(float(os.environ.get("GRID4X3_VOICE_ERROR_SECONDS", "4")))
             raise SystemExit(1) from error
         fail(str(error))
     except subprocess.CalledProcessError as error:
