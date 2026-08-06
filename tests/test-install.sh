@@ -17,6 +17,8 @@ for command in \
     grid4x3-menu \
     grid4x3-project-border \
     grid4x3-project-menu \
+    grid4x3-voice \
+    grid4x3-voice-server \
     tmux-completion-notify \
     tmux-pane-bell \
     tmux-pane-label \

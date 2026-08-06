@@ -34,6 +34,19 @@ Completion markers store only `done` or `failed` as in-memory tmux options.
 The optional prompt integration does not record commands, output, paths, or
 prompt text, and no included helper sends notifications over the network.
 
+Voice support is separately opt-in. The normal installer does not install a
+speech runtime or download model weights. `grid4x3-voice setup` performs that
+explicit networked installation into private local data directories. During a
+shortcut invocation, microphone samples are held in memory and then written to
+a mode-`0600` temporary WAV beneath a mode-`0700` runtime directory. The file
+is removed immediately after local transcription. The warm inference service
+uses only a current-user Unix socket and exits after an idle timeout. It does
+not listen on TCP, retain audio, log transcripts, or call a remote speech API.
+
+A successfully routed transcript becomes input in the selected terminal, just
+as if the user had typed it. That destination program may have its own history,
+logging, or network behavior; grid4x3 does not change those policies.
+
 ## Public release checklist
 
 Before publishing a revision:

@@ -32,8 +32,9 @@ duplicate.
 - Done/failed completion markers with a pane inbox
 - A discoverable shortcut menu
 - On-demand agent overview and reversible left status sidebar
+- Optional local push-to-talk routing to terminals 1 through 12
 - Optional tmux-resurrect and tmux-continuum integration
-- Isolated install, layout, label, agent, static-analysis, and privacy checks
+- Isolated install, layout, label, agent, voice, static-analysis, and privacy checks
 
 The repository has no host inventory, project names, terminal output, saved
 sessions, shell history, remote-access setup, credentials, analytics, or
@@ -45,6 +46,12 @@ telemetry.
 - Bash 4.3 or newer
 - Python 3.10 or newer for pane labels and agent views
 - Perl 5 and `flock` (normally provided by Perl and util-linux on Linux)
+
+The optional voice feature additionally requires FFmpeg with PulseAudio input.
+Its explicit setup command installs
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper) into an isolated
+local environment and downloads an open Whisper model. The normal installer
+does neither.
 
 ## Install
 
@@ -98,6 +105,7 @@ After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
 | `U` | Clear every completion marker |
 | `A` | Open the metadata-only agent overview |
 | `S` | Toggle the left agent-status sidebar |
+| `V` | Listen once and route speech to a numbered terminal |
 | Arrow keys | Move between panes |
 | `o` | Move to the next pane |
 
@@ -124,6 +132,51 @@ refuses to open while the window is zoomed. Select a listed agent key to close
 the sidebar, restore the grid, and focus that existing agent pane. Open the
 sidebar from the lead Codex pane and press `a` to restore the grid and open
 Codex's native `/agent` thread switcher.
+
+## Optional local voice routing
+
+Voice routing is push-to-talk, local, and off by default. Install its isolated
+runtime and model explicitly:
+
+```bash
+grid4x3-voice setup --device auto
+grid4x3-voice doctor
+```
+
+On a CUDA-capable machine, automatic setup selects the accurate `large-v3`
+model with float16 inference. CPU-only setup selects `small.en` with int8
+inference. Override either choice with `--device`, `--model`, or
+`--compute-type`. Model downloads can be several gigabytes; setup displays the
+operation before it begins.
+
+After setup, press `Prefix` + `V` and say a strict destination followed by the
+prompt:
+
+```text
+terminal eleven, review the authentication change and run the tests
+```
+
+The twelve terminal numbers are assigned in visual reading order and shown as
+`T1` through `T12` in pane borders. The assignment is stored as pane metadata
+and included in optional Resurrect checkpoints. A temporary agent sidebar is
+excluded from numbering.
+
+The router accepts only `terminal` or `pane`, a number from one through twelve,
+and a nonempty prompt. It refuses ambiguous or out-of-range destinations. Text
+is delivered through a tmux buffer so punctuation and shell metacharacters are
+literal. Recognized agent programs (`codex`, `claude`, `gemini`, `aider`, and
+`opencode`) receive Enter automatically. Every other program receives the
+paste without Enter, leaving shell commands inert for review.
+
+The microphone opens only after the shortcut and closes after detected speech
+followed by silence. `Ctrl+C` cancels. A local Unix-socket process keeps the
+model warm for 15 minutes, then exits. Audio uses a private temporary file that
+is deleted after transcription; audio and transcripts are not logged or sent
+over the network. Test capture without routing with:
+
+```bash
+grid4x3-voice check-mic
+```
 
 ## Completion markers
 
@@ -167,6 +220,10 @@ The launcher accepts a small set of optional environment variables:
 | `GRID4X3_NO_ATTACH` | `0` | Create or verify the grid without attaching |
 | `GRID4X3_SKIP_RESTORE` | `0` | Skip the optional restore wait |
 | `GRID4X3_AGENT_PANEL_WIDTH` | `20%` | Agent Deck width; accepts 1%-49% or columns |
+| `GRID4X3_VOICE_AUDIO_SOURCE` | PulseAudio `default` | Microphone source used by FFmpeg |
+| `GRID4X3_VOICE_AGENT_COMMANDS` | common agent CLIs | Comma-separated commands safe to auto-submit |
+| `GRID4X3_VOICE_END_SILENCE` | `0.8` | Seconds of silence that ends capture |
+| `GRID4X3_VOICE_IDLE_TIMEOUT` | `900` | Seconds before the warm local model exits |
 
 Example:
 
@@ -189,11 +246,11 @@ source-file ~/.config/tmux/grid4x3-resurrect.conf
 ```
 
 Install the declared plugins with the TPM install binding. The optional
-configuration saves layouts, pane labels, and project-border colours every 15
-minutes and attempts a restore when tmux starts. Saves are serialized so rapid
-label or colour changes cannot race tmux-resurrect's one-second checkpoint
-names. Pane-content capture is explicitly disabled because terminal scrollback
-can contain sensitive data.
+configuration saves layouts, pane labels, terminal voice slots, and
+project-border colours every 15 minutes and attempts a restore when tmux
+starts. Saves are serialized so rapid metadata changes cannot race
+tmux-resurrect's one-second checkpoint names. Pane-content capture is
+explicitly disabled because terminal scrollback can contain sensitive data.
 
 Use `Prefix` + `Ctrl-S` for a manual checkpoint and `Prefix` + `Ctrl-R` to
 restore. A checkpoint can restore layout metadata and working directories; it
@@ -207,6 +264,7 @@ cannot restore process memory or live connections.
 ./tests/test-agents.sh
 ./tests/test-layout.sh
 ./tests/test-pane-bell.sh
+./tests/test-voice.sh
 python3 ./tests/test-completion-notify.py
 ./tests/test-privacy.sh
 ```

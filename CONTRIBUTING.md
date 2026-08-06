@@ -11,6 +11,7 @@ Before opening a change:
 ./tests/test-agents.sh
 ./tests/test-layout.sh
 ./tests/test-pane-bell.sh
+./tests/test-voice.sh
 python3 ./tests/test-completion-notify.py
 ./tests/test-privacy.sh
 ```
@@ -26,3 +27,4 @@ Changes should preserve these guarantees:
 - no mutation of unrelated tmux sessions
 - no network calls, telemetry, or hidden dependency installation
 - no persisted pane contents
+- no persisted microphone audio or voice transcripts

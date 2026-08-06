@@ -2,6 +2,7 @@
 set -Eeuo pipefail
 
 tmux_bin="${TMUX_BIN:-tmux}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 socket="${GRID4X3_SOCKET:-}"
 session="${GRID4X3_SESSION:-grid4x3}"
 root="${GRID4X3_ROOT:-$PWD}"
@@ -107,6 +108,13 @@ if ! tmux_cmd has-session -t "=$session" 2>/dev/null; then
         echo "grid4x3: expected 12 panes, created $pane_count" >&2
         false
     fi
+
+    window_id="$(
+        tmux_cmd display-message -p -t "$target" '#{window_id}'
+    )"
+    "$script_dir/grid4x3-voice" ensure-slots \
+        "$(tmux_cmd display-message -p '#{socket_path}')" \
+        "$window_id" >/dev/null
 
     tmux_cmd select-pane -t "$target.0"
 fi

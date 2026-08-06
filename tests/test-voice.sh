@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+test_dir="$(mktemp -d)"
+socket="$test_dir/tmux.sock"
+session="grid4x3-voice-test"
+workspace="$test_dir/workspace"
+marker_one="$workspace/x"
+marker_two="$workspace/y"
+mkdir -p "$workspace"
+
+cleanup() {
+    if [[ -n "${server_pid:-}" ]]; then
+        kill "$server_pid" >/dev/null 2>&1 || true
+        wait "$server_pid" >/dev/null 2>&1 || true
+    fi
+    tmux -S "$socket" kill-server >/dev/null 2>&1 || true
+    rm -rf -- "$test_dir"
+}
+trap cleanup EXIT
+
+GRID4X3_SOCKET="$socket" \
+GRID4X3_SESSION="$session" \
+GRID4X3_ROOT="$workspace" \
+GRID4X3_START_SIZE=200x60 \
+GRID4X3_NO_ATTACH=1 \
+GRID4X3_SKIP_RESTORE=1 \
+    "$repo_dir/bin/grid4x3"
+
+window_id="$(
+    tmux -S "$socket" display-message -p -t "=$session:0" '#{window_id}'
+)"
+
+[[ "$(
+    "$repo_dir/bin/grid4x3-voice" parse \
+        'terminal eleven, review the authentication tests'
+)" == $'11\treview the authentication tests' ]]
+[[ "$(
+    "$repo_dir/bin/grid4x3-voice" parse 'Pane number 4: summarize this'
+)" == $'4\tsummarize this' ]]
+if "$repo_dir/bin/grid4x3-voice" parse \
+    'terminal thirteen, do not route this' >/dev/null 2>&1; then
+    echo "FAIL voice: out-of-range terminal was accepted" >&2
+    exit 1
+fi
+if "$repo_dir/bin/grid4x3-voice" parse \
+    'run this without a terminal' >/dev/null 2>&1; then
+    echo "FAIL voice: destination-free transcript was accepted" >&2
+    exit 1
+fi
+
+mapfile -t ordered_panes < <(
+    tmux -S "$socket" list-panes -t "$window_id" \
+        -F $'#{pane_top}\t#{pane_left}\t#{pane_id}\t#{@grid4x3_slot}' |
+        sort -n -k1,1 -k2,2
+)
+[[ "${#ordered_panes[@]}" == "12" ]]
+for index in "${!ordered_panes[@]}"; do
+    IFS=$'\t' read -r _top _left _pane slot <<<"${ordered_panes[$index]}"
+    [[ "$slot" == "$((index + 1))" ]]
+done
+
+IFS=$'\t' read -r _top _left pane_eleven _slot <<<"${ordered_panes[10]}"
+IFS=$'\t' read -r _top _left pane_twelve _slot <<<"${ordered_panes[11]}"
+active_before="$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
+)"
+layout_before="$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{window_layout}'
+)"
+
+# A recognized agent receives literal text plus Enter. Shell metacharacters
+# must never be interpreted by the routing process itself.
+install -m 0755 /bin/cat "$test_dir/codex"
+tmux -S "$socket" respawn-pane -k -t "$pane_eleven" "$test_dir/codex"
+sleep 0.1
+literal_prompt="terminal eleven, run \$(touch x) and \`touch y\`"
+GRID4X3_VOICE_AGENT_COMMANDS=codex \
+    "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    "$literal_prompt" \
+    >/dev/null
+sleep 0.1
+capture="$(tmux -S "$socket" capture-pane -p -t "$pane_eleven")"
+grep -Fq "run \$(touch x) and \`touch y\`" <<<"$capture"
+[[ ! -e "$marker_one" && ! -e "$marker_two" ]]
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
+)" == "$active_before" ]]
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{window_layout}'
+)" == "$layout_before" ]]
+
+# An unknown foreground command receives a paste but never Enter. This keeps a
+# dictated shell command inert until the user reviews it in that pane.
+tmux -S "$socket" respawn-pane -k -t "$pane_twelve" \
+    "cd '$workspace' && exec bash --noprofile --norc"
+sleep 0.1
+GRID4X3_VOICE_AGENT_COMMANDS=codex \
+    "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    "terminal twelve, touch $marker_one" >/dev/null
+sleep 0.1
+[[ ! -e "$marker_one" ]]
+tmux -S "$socket" send-keys -t "$pane_twelve" C-u
+
+# The shortcut's listen path can be tested without a microphone or model. It
+# still uses the real parser, slot lookup, buffer paste, and submit policy.
+GRID4X3_VOICE_TEST_TRANSCRIPT='terminal eleven, inspect the current diff' \
+GRID4X3_VOICE_AGENT_COMMANDS=codex \
+GRID4X3_VOICE_RECEIPT_SECONDS=0 \
+    "$repo_dir/bin/grid4x3-voice" listen "$socket" "$window_id" >/dev/null
+sleep 0.1
+tmux -S "$socket" capture-pane -p -t "$pane_eleven" |
+    grep -Fq 'inspect the current diff'
+
+# A missing or corrupt slot is repaired by current visual order without adding,
+# removing, selecting, zooming, or resizing panes.
+tmux -S "$socket" resize-pane -Z -t "$active_before"
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{window_zoomed_flag}'
+)" == "1" ]]
+tmux -S "$socket" set-option -pu -t "$pane_eleven" @grid4x3_slot
+"$repo_dir/bin/grid4x3-voice" ensure-slots "$socket" "$window_id" >/dev/null
+[[ "$(
+    tmux -S "$socket" show-options -pqv -t "$pane_eleven" @grid4x3_slot
+)" == "11" ]]
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
+)" == "$active_before" ]]
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{window_layout}'
+)" == "$layout_before" ]]
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{window_zoomed_flag}'
+)" == "1" ]]
+tmux -S "$socket" resize-pane -Z -t "$active_before"
+
+# Exercise the private Unix-socket protocol with a synthetic model module. No
+# network, microphone, or real model weights are involved in this test.
+mkdir -p "$test_dir/fake-python" "$test_dir/models"
+cat >"$test_dir/fake-python/faster_whisper.py" <<'PY'
+class Segment:
+    text = " terminal eleven, protocol test "
+    avg_logprob = -0.1
+
+
+class WhisperModel:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def transcribe(self, *args, **kwargs):
+        return iter([Segment()]), object()
+PY
+printf 'synthetic audio' >"$test_dir/audio.wav"
+chmod 0600 "$test_dir/audio.wav"
+server_socket="$test_dir/voice.sock"
+PYTHONPATH="$test_dir/fake-python" \
+    python3 "$repo_dir/bin/grid4x3-voice-server" \
+    --serve \
+    --socket "$server_socket" \
+    --model fixture \
+    --model-dir "$test_dir/models" \
+    --device cpu \
+    --compute-type int8 \
+    --idle-timeout 30 &
+server_pid=$!
+for _ in {1..50}; do
+    [[ -S "$server_socket" ]] && break
+    sleep 0.02
+done
+[[ -S "$server_socket" ]]
+python3 - "$server_socket" "$test_dir/audio.wav" <<'PY'
+import json
+import socket
+import sys
+
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client.connect(sys.argv[1])
+client.sendall(
+    json.dumps(
+        {"action": "transcribe", "audio_path": sys.argv[2], "language": "en"}
+    ).encode("utf-8")
+    + b"\n"
+)
+response = json.loads(client.makefile("rb").readline())
+assert response["ok"] is True
+assert response["text"] == "terminal eleven, protocol test"
+assert response["average_log_probability"] == -0.1
+PY
+
+printf 'PASS voice: slots parser safe-routing submit-policy local-protocol\n'

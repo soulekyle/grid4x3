@@ -8,6 +8,7 @@ shellcheck \
     "$repo_dir/bin/grid4x3" \
     "$repo_dir/bin/grid4x3-menu" \
     "$repo_dir/bin/grid4x3-project-menu" \
+    "$repo_dir/tests/test-voice.sh" \
     "$repo_dir/bin/tmux-resurrect-save" \
     "$repo_dir/bin/tmux-status-autohide" \
     "$repo_dir/shell/grid4x3-notify.bash" \
@@ -18,13 +19,17 @@ shellcheck \
     "$repo_dir/tests/test-static.sh" \
     "$repo_dir/tests/test-privacy.sh"
 
-python3 - "$repo_dir/bin/tmux-pane-label" <<'PY'
+python3 - \
+    "$repo_dir/bin/tmux-pane-label" \
+    "$repo_dir/bin/grid4x3-voice" \
+    "$repo_dir/bin/grid4x3-voice-server" <<'PY'
 import ast
 import pathlib
 import sys
 
-path = pathlib.Path(sys.argv[1])
-ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+for argument in sys.argv[1:]:
+    path = pathlib.Path(argument)
+    ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 PY
 
 python3 - "$repo_dir/bin/grid4x3-agents" <<'PY'
@@ -60,6 +65,8 @@ tmux -L "grid4x3-config-$$" list-keys -T prefix A |
     grep -Fq 'grid4x3-agents overview'
 tmux -L "grid4x3-config-$$" list-keys -T prefix S |
     grep -Fq 'grid4x3-agents toggle-sidebar'
+tmux -L "grid4x3-config-$$" list-keys -T prefix V |
+    grep -Fq 'grid4x3-voice listen'
 tmux -L "grid4x3-config-$$" list-keys -T prefix h |
     grep -Fq 'grid4x3-menu'
 tmux -L "grid4x3-config-$$" list-keys -T prefix C-b |
@@ -86,6 +93,13 @@ GRID4X3_MENU_DRY_RUN=1 \
     "$window_id" \
     "$pane_id" |
     grep -Fq 'grid4x3-project-menu'
+GRID4X3_MENU_DRY_RUN=1 \
+    "$repo_dir/bin/grid4x3-menu" \
+    /dev/ttys999 \
+    "$socket_path" \
+    "$window_id" \
+    "$pane_id" |
+    grep -Fq 'grid4x3-voice'
 GRID4X3_MENU_DRY_RUN=1 \
     "$repo_dir/bin/grid4x3-project-menu" \
     /dev/ttys999 \
