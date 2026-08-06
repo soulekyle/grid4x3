@@ -156,10 +156,11 @@ prompt, then press `Enter` to transcribe and route it:
 terminal eleven, review the authentication change and run the tests
 ```
 
-The twelve terminal numbers are assigned in visual reading order and shown as
-`T1` through `T12` in pane borders. The assignment is stored as pane metadata
-and included in optional Resurrect checkpoints. A temporary agent sidebar is
-excluded from numbering.
+The twelve terminal numbers are assigned in visual reading order and stored as
+hidden pane metadata, so voice routing remains stable without adding `T1`
+through `T12` labels to the pane borders. The assignment is included in
+optional Resurrect checkpoints. A temporary agent sidebar is excluded from
+numbering.
 
 The router accepts only `terminal` or `pane`, a number from one through twelve,
 and a nonempty prompt. It refuses ambiguous or out-of-range destinations. Text

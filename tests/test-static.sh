@@ -61,6 +61,12 @@ trap 'tmux -L "grid4x3-config-$$" kill-server >/dev/null 2>&1 || true' EXIT
 tmux -L "grid4x3-config-$$" set-option -g @grid4x3-bin "$repo_dir/bin"
 tmux -L "grid4x3-config-$$" source-file "$repo_dir/tmux/grid4x3.conf"
 
+if tmux -L "grid4x3-config-$$" show-options -gv pane-border-format |
+    grep -Fq '@grid4x3_slot'; then
+    echo "FAIL static: hidden voice slot leaked into pane border" >&2
+    exit 1
+fi
+
 tmux -L "grid4x3-config-$$" list-keys -T prefix A |
     grep -Fq 'grid4x3-agents overview'
 tmux -L "grid4x3-config-$$" list-keys -T prefix S |
