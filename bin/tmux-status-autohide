@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+socket_path="${1:-}"
+requested_session="${2:-}"
+continuum_save="$HOME/.tmux/plugins/tmux-continuum/scripts/continuum_save.sh"
+
+tmux_command=(tmux)
+if [[ -n "$socket_path" ]]; then
+    tmux_command+=(-S "$socket_path")
+fi
+
+run_tmux() {
+    "${tmux_command[@]}" "$@"
+}
+
+lock_seed="${socket_path:-default}"
+lock_key="$(printf '%s' "$lock_seed" | cksum | awk '{print $1}')"
+lock_path="${XDG_RUNTIME_DIR:-/tmp}/tmux-status-autohide-${UID}-${lock_key}.lock"
+exec {status_lock_fd}>"$lock_path"
+flock "$status_lock_fd"
+
+if [[ -n "$requested_session" ]]; then
+    sessions=("$requested_session")
+else
+    mapfile -t sessions < <(run_tmux list-sessions -F '#{session_name}')
+fi
+
+for session in "${sessions[@]}"; do
+    if run_tmux has-session -t "$session" 2>/dev/null &&
+        [[ "$(run_tmux show-options -qv -t "$session" status)" != "off" ]]; then
+        run_tmux set-option -q -t "$session" status off
+    fi
+done
+
+# Continuum normally checks its interval from a rendered status command. With
+# status disabled, state and focus events provide the quiet save trigger.
+tmux_environment="${TMUX:-}"
+active_socket="${tmux_environment%%,*}"
+if [[ -n "$tmux_environment" && -x "$continuum_save" &&
+    (-z "$socket_path" || "$active_socket" == "$socket_path") ]]; then
+    "$continuum_save" >/dev/null 2>&1 || true
+fi

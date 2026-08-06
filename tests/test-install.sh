@@ -11,10 +11,25 @@ mkdir -p "$test_home"
 HOME="$test_home" XDG_CONFIG_HOME="$test_config" \
     "$repo_dir/install.sh" >/dev/null
 
-for command in grid4x3 grid4x3-agents tmux-pane-label tmux-resurrect-save; do
+for command in \
+    grid4x3 \
+    grid4x3-agents \
+    grid4x3-menu \
+    grid4x3-project-border \
+    grid4x3-project-menu \
+    tmux-completion-notify \
+    tmux-pane-bell \
+    tmux-pane-label \
+    tmux-resurrect-save \
+    tmux-status-autohide; do
     cmp "$repo_dir/bin/$command" "$test_home/.local/bin/$command"
     [[ -x "$test_home/.local/bin/$command" ]]
 done
+
+cmp \
+    "$repo_dir/shell/grid4x3-notify.bash" \
+    "$test_config/grid4x3/grid4x3-notify.bash"
+[[ ! -x "$test_config/grid4x3/grid4x3-notify.bash" ]]
 
 for config in grid4x3.conf grid4x3-resurrect.conf; do
     cmp "$repo_dir/tmux/$config" "$test_config/tmux/$config"

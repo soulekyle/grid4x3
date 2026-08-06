@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target_client="${1:-}"
+socket="${2:-}"
+target_window="${3:-}"
+target_pane="${4:-}"
+dry_run="${GRID4X3_MENU_DRY_RUN:-0}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+fail() {
+    echo "grid4x3-menu: $*" >&2
+    exit 2
+}
+
+[[ "$socket" == /* ]] || fail "missing or invalid tmux socket"
+[[ "$target_window" == @* ]] || fail "missing or invalid tmux window"
+[[ "$target_pane" == %* ]] || fail "missing or invalid tmux pane"
+tmux -S "$socket" has-session -t "$target_window" 2>/dev/null ||
+    fail "tmux target does not exist: $target_window"
+
+if [[ "$dry_run" != "1" ]]; then
+    [[ "$target_client" == /dev/* ]] ||
+        fail "missing or invalid tmux client"
+fi
+
+label_action="command-prompt -p 'Pane label (blank clears):' -I '#{@pane_label}' 'run-shell -b \"$script_dir/tmux-pane-label set \\\"$socket\\\" \\\"$target_pane\\\" \\\"%%\\\"\"'"
+colour_action="run-shell -b \"$script_dir/grid4x3-project-menu \\\"$target_client\\\" \\\"$socket\\\" \\\"$target_pane\\\"\""
+clear_label_action="run-shell -b \"$script_dir/tmux-pane-label clear \\\"$socket\\\" \\\"$target_pane\\\"\""
+clear_all_labels_action="run-shell -b \"$script_dir/tmux-pane-label clear-all \\\"$socket\\\" \\\"$target_window\\\"\""
+clear_unread_action="run-shell -b \"$script_dir/tmux-pane-bell clear-all \\\"$socket\\\"\""
+save_action="run-shell \"$script_dir/tmux-resurrect-save\""
+restore_action="confirm-before -p 'Restore last tmux checkpoint? (y/n)' 'run-shell \"$HOME/.tmux/plugins/tmux-resurrect/scripts/restore.sh\"'"
+agent_overview_action="display-popup -E -c \"$target_client\" -w 88% -h 82% \"$script_dir/grid4x3-agents overview \\\"$socket\\\" \\\"$target_window\\\"\""
+agent_sidebar_action="run-shell -b \"$script_dir/grid4x3-agents toggle-sidebar \\\"$socket\\\" \\\"$target_window\\\"\""
+
+menu=(
+    display-menu
+    -c "$target_client"
+    -T "#[align=centre]grid4x3 shortcuts"
+    "Prefix = Ctrl+B, release, then the listed key" "" ""
+    "" "" ""
+    "#[bold]AGENTS#[default]" "" ""
+    "Open agent overview                  Prefix + Shift+A" A "$agent_overview_action"
+    "Toggle left agent sidebar            Prefix + Shift+S" S "$agent_sidebar_action"
+    "" "" ""
+    "#[bold]NAMES & PROJECT COLOURS#[default]" "" ""
+    "Name or rename pane                  Prefix + e" e "$label_action"
+    "Clear this pane name                 Prefix + k" k "$clear_label_action"
+    "Clear all pane names                 Prefix + Shift+K" K "$clear_all_labels_action"
+    "Project-colour menu                  Ctrl+B twice" p "$colour_action"
+    "Send literal Ctrl+B                  Prefix + Shift+B" B "send-prefix -t \"$target_pane\""
+    "" "" ""
+    "#[bold]PANES & WINDOWS#[default]" "" ""
+    "Toggle pane zoom                     Prefix + z" z "resize-pane -Z -t \"$target_pane\""
+    "Show pane numbers                    Prefix + q" q "display-panes -t \"$target_client\""
+    "New window in current directory      Prefix + c" c "new-window -c '#{pane_current_path}'"
+    "Detach from tmux                     Prefix + d" d "detach-client -t \"$target_client\""
+    "" "" ""
+    "#[bold]COMPLETION & PERSISTENCE#[default]" "" ""
+    "Next completed pane                  Prefix + u" u "run-shell -b \"$script_dir/tmux-pane-bell next \\\"$socket\\\" \\\"$target_client\\\" \\\"$target_pane\\\"\""
+    "Clear completion markers             Prefix + Shift+U" U "$clear_unread_action"
+    "Save checkpoint                      Prefix + Ctrl+S" s "$save_action"
+    "Restore checkpoint…                  Prefix + Ctrl+R" r "$restore_action"
+    "Built-in tmux key list               Prefix + ?" "?" "list-keys -N"
+)
+
+if [[ "$dry_run" == "1" ]]; then
+    printf '%q ' tmux -S "$socket" "${menu[@]}"
+    printf '\n'
+    exit 0
+fi
+
+tmux -S "$socket" "${menu[@]}"

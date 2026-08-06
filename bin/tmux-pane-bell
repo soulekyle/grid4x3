@@ -1,0 +1,250 @@
+#!/usr/bin/env perl
+
+use strict;
+use warnings;
+
+my $tmux = $ENV{TMUX_BIN} || 'tmux';
+
+sub usage {
+    die "usage: tmux-pane-bell mark SOCKET PANE [done|failed] "
+        . "[force-visible] | clear SOCKET PANE | clear-all SOCKET | "
+        . "recount SOCKET | next SOCKET CLIENT CURRENT_PANE\n";
+}
+
+my $action = shift // usage();
+my $socket = shift // usage();
+
+sub tmux_system {
+    return system($tmux, '-S', $socket, @_) == 0;
+}
+
+sub tmux_capture {
+    my (@arguments) = @_;
+    open(my $pipe, '-|', $tmux, '-S', $socket, @arguments) or return;
+    local $/;
+    my $output = <$pipe> // '';
+    my $ok = close($pipe);
+    return $ok ? $output : undef;
+}
+
+sub pane_is_seen {
+    my ($pane) = @_;
+    my $clients = tmux_capture(
+        'list-clients',
+        '-F',
+        '#{pane_id}|#{client_flags}',
+    );
+    return 0 if !defined($clients);
+
+    for my $line (split(/\n/, $clients)) {
+        my ($active_pane, $flags) = split(/\|/, $line, 2);
+        next if !defined($active_pane) || !defined($flags);
+        return 1 if $active_pane eq $pane
+            && grep { $_ eq 'focused' } split(/,/, $flags);
+    }
+
+    return 0;
+}
+
+sub pane_is_unread {
+    my ($pane) = @_;
+    my $state = tmux_capture(
+        'display-message',
+        '-p',
+        '-t',
+        $pane,
+        '#{@unread_state}',
+    );
+    return 1 if defined($state) && $state =~ /^(?:done|failed)\s*$/;
+
+    my $legacy = tmux_capture(
+        'display-message',
+        '-p',
+        '-t',
+        $pane,
+        '#{@unread_bell}',
+    );
+    return defined($legacy) && $legacy =~ /^1\s*$/;
+}
+
+sub pane_state {
+    my ($pane) = @_;
+    my $state = tmux_capture(
+        'display-message',
+        '-p',
+        '-t',
+        $pane,
+        '#{@unread_state}',
+    );
+    return $1 if defined($state) && $state =~ /^(done|failed)\s*$/;
+    return pane_is_unread($pane) ? 'done' : '';
+}
+
+sub panes {
+    my $output = tmux_capture('list-panes', '-a', '-F', '#{pane_id}');
+    return () if !defined($output);
+    my @panes = split(/\n/, $output);
+    s/^\s+|\s+$//g for @panes;
+    return grep { $_ ne '' } @panes;
+}
+
+sub set_count {
+    my ($option, $count) = @_;
+    if ($count > 0) {
+        return tmux_system('set-option', '-gq', $option, $count);
+    }
+    return tmux_system('set-option', '-gqu', $option);
+}
+
+sub refresh_counts {
+    my $done = 0;
+    my $failed = 0;
+
+    for my $pane (panes()) {
+        my $state = pane_state($pane);
+        $done += 1 if $state eq 'done';
+        $failed += 1 if $state eq 'failed';
+    }
+
+    my $done_ok = set_count('@unread_done_count', $done);
+    my $failed_ok = set_count('@unread_failed_count', $failed);
+    return $done_ok && $failed_ok;
+}
+
+sub mark_unread {
+    my ($pane, $state, $force_visible) = @_;
+    return refresh_counts() if !$force_visible && pane_is_seen($pane);
+
+    my $marked = tmux_system(
+        'set-option',
+        '-p',
+        '-t',
+        $pane,
+        '@unread_state',
+        $state,
+    );
+    tmux_system('set-option', '-pqu', '-t', $pane, '@unread_bell');
+    return $marked && refresh_counts();
+}
+
+sub clear_unread {
+    my ($pane) = @_;
+    return refresh_counts() if !pane_is_unread($pane);
+
+    my $state_cleared = tmux_system(
+        'set-option',
+        '-pqu',
+        '-t',
+        $pane,
+        '@unread_state',
+    );
+    my $legacy_cleared = tmux_system(
+        'set-option',
+        '-pqu',
+        '-t',
+        $pane,
+        '@unread_bell',
+    );
+    return $state_cleared && $legacy_cleared && refresh_counts();
+}
+
+sub clear_all {
+    my $ok = 1;
+    for my $pane (panes()) {
+        next if !pane_is_unread($pane);
+        $ok &&= tmux_system(
+            'set-option',
+            '-pqu',
+            '-t',
+            $pane,
+            '@unread_state',
+        );
+        $ok &&= tmux_system(
+            'set-option',
+            '-pqu',
+            '-t',
+            $pane,
+            '@unread_bell',
+        );
+    }
+    return $ok && refresh_counts();
+}
+
+sub next_unread {
+    my ($client, $current_pane) = @_;
+    return 0 if $client !~ m{^/dev/[A-Za-z0-9._/-]+$};
+
+    my @all_panes = panes();
+    return 0 if !@all_panes;
+
+    my $current_index = -1;
+    for my $index (0 .. $#all_panes) {
+        $current_index = $index if $all_panes[$index] eq $current_pane;
+    }
+
+    my $target;
+    for my $offset (1 .. scalar(@all_panes)) {
+        my $index = ($current_index + $offset) % scalar(@all_panes);
+        if (pane_is_unread($all_panes[$index])) {
+            $target = $all_panes[$index];
+            last;
+        }
+    }
+
+    if (!defined($target)) {
+        return tmux_system(
+            'display-message',
+            '-c',
+            $client,
+            'No unread panes',
+        );
+    }
+
+    my $target_window = tmux_capture(
+        'display-message',
+        '-p',
+        '-t',
+        $target,
+        '#{session_name}:#{window_index}',
+    );
+    return 0 if !defined($target_window);
+    chomp($target_window);
+    return 0 if $target_window eq '';
+
+    my $selected = tmux_system('select-pane', '-t', $target);
+    my $switched = tmux_system(
+        'switch-client',
+        '-c',
+        $client,
+        '-t',
+        $target_window,
+    );
+    return 0 if !$selected || !$switched;
+
+    return clear_unread($target);
+}
+
+my $ok;
+if ($action eq 'mark') {
+    my $pane = shift // usage();
+    my $state = shift // 'done';
+    my $force_visible = shift // 0;
+    usage() if $state ne 'done' && $state ne 'failed';
+    usage() if $force_visible !~ /^(?:0|1)$/;
+    $ok = mark_unread($pane, $state, $force_visible);
+} elsif ($action eq 'clear') {
+    my $pane = shift // usage();
+    $ok = clear_unread($pane);
+} elsif ($action eq 'clear-all') {
+    $ok = clear_all();
+} elsif ($action eq 'recount') {
+    $ok = refresh_counts();
+} elsif ($action eq 'next') {
+    my $client = shift // usage();
+    my $current_pane = shift // usage();
+    $ok = next_unread($client, $current_pane);
+} else {
+    usage();
+}
+
+exit($ok ? 0 : 1);

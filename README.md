@@ -27,6 +27,10 @@ duplicate.
 - Idempotent session reuse
 - Optional initial canvas sizing
 - Persistent, user-defined pane labels
+- Persistent pane- and row-level project-border colours
+- An opinionated statusless Catppuccin Mocha tmux profile
+- Done/failed completion markers with a pane inbox
+- A discoverable shortcut menu
 - On-demand agent overview and reversible left status sidebar
 - Optional tmux-resurrect and tmux-continuum integration
 - Isolated install, layout, label, agent, static-analysis, and privacy checks
@@ -37,9 +41,10 @@ telemetry.
 
 ## Requirements
 
-- tmux 3.2 or newer
+- tmux 3.4 or newer
 - Bash 4.3 or newer
 - Python 3.10 or newer for pane labels and agent views
+- Perl 5 and `flock` (normally provided by Perl and util-linux on Linux)
 
 ## Install
 
@@ -65,14 +70,16 @@ Start the grid from any directory:
 grid4x3
 ```
 
-The installer copies `grid4x3`, `grid4x3-agents`, `tmux-pane-label`, and
-`tmux-resurrect-save` into `~/.local/bin`, plus configuration fragments into
-`~/.config/tmux`. It does not edit shell files, edit `~/.tmux.conf`, download
-plugins, or send data anywhere.
+The installer copies the launcher, agent view, shortcut and project-border
+menus, completion-marker helpers, pane metadata helper, status guard, and
+Resurrect wrapper into `~/.local/bin`. It installs tmux fragments into
+`~/.config/tmux` and an optional Bash integration snippet into
+`~/.config/grid4x3`. It does not edit shell files, edit `~/.tmux.conf`,
+download plugins, or send data anywhere.
 
-grid4x3 does not configure terminal-emulator themes, cursors, fonts, window
-padding, shell prompts, or Codex preferences. The included tmux fragment
-controls only the layout and internal pane borders.
+grid4x3 does not edit terminal-emulator profiles, fonts, window padding, shell
+prompts, or Codex preferences. Its tmux fragment supplies the statusless
+Catppuccin Mocha palette and grid controls inside tmux.
 
 ## Shortcuts
 
@@ -81,8 +88,14 @@ After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
 | Key | Action |
 | --- | --- |
 | `e` | Name or clear the active pane |
+| `T` | Name or clear the active pane (alternate binding) |
 | `k` | Clear the active pane label |
 | `K` | Clear every label in the current window |
+| `Ctrl-B` | Open the project-border colour menu |
+| `B` | Send a literal prefix to the active program |
+| `h` | Open the discoverable Grid4x3 shortcut menu |
+| `u` | Visit the next pane with a completion marker |
+| `U` | Clear every completion marker |
 | `A` | Open the metadata-only agent overview |
 | `S` | Toggle the left agent-status sidebar |
 | Arrow keys | Move between panes |
@@ -90,6 +103,11 @@ After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
 
 Labels are stored separately from application-controlled pane titles, so a
 program cannot accidentally replace them.
+
+Project colours can be assigned to one pane or every pane in the same visual
+row. They are stored as tmux metadata and saved alongside labels when optional
+Resurrect integration is enabled. The selected pane remains cyan; failed and
+completed work temporarily takes visual priority over the project colour.
 
 The agent overview detects common foreground agent commands from tmux metadata
 and labels top-level panes as `OPEN`, `DONE`, or `NEEDS ATTENTION`. It never
@@ -106,6 +124,35 @@ refuses to open while the window is zoomed. Select a listed agent key to close
 the sidebar, restore the grid, and focus that existing agent pane. Open the
 sidebar from the lead Codex pane and press `a` to restore the grid and open
 Codex's native `/agent` thread switcher.
+
+## Completion markers
+
+The tmux profile includes a small done/failed inbox. Mark a background
+pane directly with:
+
+```bash
+tmux-pane-bell mark "${TMUX%%,*}" "$TMUX_PANE" done
+tmux-pane-bell mark "${TMUX%%,*}" "$TMUX_PANE" failed
+```
+
+A marker is suppressed when that exact pane is already selected in a focused
+tmux client. Selecting a marked pane clears it; `Prefix` + `u` visits the next
+marked pane and `Prefix` + `U` clears the inbox.
+
+To mark interactive Bash commands when they return to the prompt, add this
+explicit line to `~/.bashrc` after installation:
+
+```bash
+source "${XDG_CONFIG_HOME:-$HOME/.config}/grid4x3/grid4x3-notify.bash"
+```
+
+The snippet ignores the first prompt and only marks a pane after a history
+entry finishes. It does not read, store, or transmit the command or its output.
+
+`tmux-completion-notify --complete` provides an explicit completion signal for
+agent workflows. Other arguments, including generic turn-complete callbacks,
+are deliberately ignored because a response turn may only be progress, a
+question, or a blocked handoff.
 
 ## Configuration
 
@@ -142,9 +189,11 @@ source-file ~/.config/tmux/grid4x3-resurrect.conf
 ```
 
 Install the declared plugins with the TPM install binding. The optional
-configuration saves layouts and pane labels every 15 minutes and attempts a
-restore when tmux starts. Pane-content capture is explicitly disabled because
-terminal scrollback can contain sensitive data.
+configuration saves layouts, pane labels, and project-border colours every 15
+minutes and attempts a restore when tmux starts. Saves are serialized so rapid
+label or colour changes cannot race tmux-resurrect's one-second checkpoint
+names. Pane-content capture is explicitly disabled because terminal scrollback
+can contain sensitive data.
 
 Use `Prefix` + `Ctrl-S` for a manual checkpoint and `Prefix` + `Ctrl-R` to
 restore. A checkpoint can restore layout metadata and working directories; it
@@ -157,6 +206,8 @@ cannot restore process memory or live connections.
 ./tests/test-install.sh
 ./tests/test-agents.sh
 ./tests/test-layout.sh
+./tests/test-pane-bell.sh
+python3 ./tests/test-completion-notify.py
 ./tests/test-privacy.sh
 ```
 
