@@ -433,7 +433,7 @@ def stop_process(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=2)
 
 
-def capture_audio() -> tuple[Path, Path]:
+def capture_audio(manual_stop: bool = False) -> tuple[Path, Path]:
     ffmpeg = shutil.which(os.environ.get("GRID4X3_VOICE_FFMPEG", "ffmpeg"))
     if not ffmpeg:
         raise VoiceError("FFmpeg is required for microphone capture")
@@ -506,18 +506,31 @@ def capture_audio() -> tuple[Path, Path]:
     end_silence_frames = max(1, int(silence_seconds * 1000 / FRAME_MILLISECONDS))
     started_at = time.monotonic()
     start_deadline = start_grace + start_timeout
+    stop_input = sys.stdin if manual_stop else None
 
     try:
         while time.monotonic() - started_at < max_seconds:
             elapsed = time.monotonic() - started_at
-            readable, _, _ = select.select([process.stdout], [], [], 0.5)
+            inputs = [process.stdout]
+            if stop_input is not None:
+                inputs.append(stop_input)
+            readable, _, _ = select.select(inputs, [], [], 0.5)
+            if stop_input is not None and stop_input in readable:
+                stop_input.readline()
+                break
             if not readable:
                 if process.poll() is not None:
                     break
-                if not heard_speech and elapsed >= start_deadline:
+                if (
+                    not manual_stop
+                    and not heard_speech
+                    and elapsed >= start_deadline
+                ):
                     raise VoiceError(
                         "no speech was detected before the listening timeout"
                     )
+                continue
+            if process.stdout not in readable:
                 continue
             frame = process.stdout.read(FRAME_BYTES)
             if len(frame) != FRAME_BYTES:
@@ -553,11 +566,12 @@ def capture_audio() -> tuple[Path, Path]:
                 else:
                     silent_frames += 1
                 if (
-                    voiced_frames >= minimum_voice_frames
+                    not manual_stop
+                    and voiced_frames >= minimum_voice_frames
                     and silent_frames >= end_silence_frames
                 ):
                     break
-            elif elapsed >= start_deadline:
+            elif not manual_stop and elapsed >= start_deadline:
                 raise VoiceError("no speech was detected before the listening timeout")
     finally:
         stop_process(process)
@@ -883,11 +897,18 @@ def listen(socket_name: str, window: str) -> None:
             transcript = os.environ["GRID4X3_VOICE_TEST_TRANSCRIPT"]
         else:
             load_config()
-            print(
-                "Listening… start speaking when this appears. Ctrl+C cancels.",
-                flush=True,
-            )
-            private_dir, audio_path = capture_audio()
+            manual_stop = sys.stdin.isatty()
+            if manual_stop:
+                print(
+                    "Recording… speak now, then press Enter. Ctrl+C cancels.",
+                    flush=True,
+                )
+            else:
+                print(
+                    "Listening… start speaking when this appears. Ctrl+C cancels.",
+                    flush=True,
+                )
+            private_dir, audio_path = capture_audio(manual_stop=manual_stop)
             transcript = transcribe_audio(audio_path)
         print(f"Heard: {transcript}", flush=True)
         receipt = route_transcript(socket_name, window, transcript)
@@ -902,8 +923,15 @@ def check_microphone() -> None:
     load_config()
     private_dir: Path | None = None
     try:
-        print("Listening… say a short test phrase. Ctrl+C cancels.", flush=True)
-        private_dir, audio_path = capture_audio()
+        manual_stop = sys.stdin.isatty()
+        if manual_stop:
+            print(
+                "Recording… say a test phrase, then press Enter. Ctrl+C cancels.",
+                flush=True,
+            )
+        else:
+            print("Listening… say a short test phrase. Ctrl+C cancels.", flush=True)
+        private_dir, audio_path = capture_audio(manual_stop=manual_stop)
         transcript = transcribe_audio(audio_path)
         print(f"Local transcript: {transcript}")
     finally:

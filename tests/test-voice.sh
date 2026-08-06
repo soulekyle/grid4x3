@@ -78,7 +78,7 @@ import time
 def frame(level):
     return struct.pack("<h", level) * 320
 
-for level, count in ((2400, 15), (0, 25), (2400, 15), (0, 15)):
+for level, count in ((2400, 15), (0, 25), (2400, 15), (0, 180)):
     for _ in range(count):
         os.write(1, frame(level))
         time.sleep(0.02)
@@ -104,6 +104,45 @@ try:
     with wave.open(str(audio_path), "rb") as audio:
         assert audio.getnframes() / audio.getframerate() >= 1.0
 finally:
+    shutil.rmtree(private_dir)
+PY
+
+# An interactive popup never stops merely because silence follows speech. It
+# records until the user presses Enter, even though the automatic path would
+# already have ended.
+GRID4X3_VOICE_FFMPEG="$test_dir/fake-ffmpeg" \
+GRID4X3_VOICE_RUNTIME_DIR="$test_dir/manual-runtime" \
+GRID4X3_VOICE_START_GRACE=0.6 \
+GRID4X3_VOICE_START_TIMEOUT=2 \
+GRID4X3_VOICE_MAX_SECONDS=4 \
+GRID4X3_VOICE_END_SILENCE=0.2 \
+GRID4X3_VOICE_MIN_SPEECH=0.18 \
+GRID4X3_VOICE_RMS_THRESHOLD=1000 \
+python3 - "$repo_dir/bin/grid4x3-voice" <<'PY'
+import os
+import runpy
+import shutil
+import sys
+import threading
+import time
+import wave
+
+voice_module = runpy.run_path(sys.argv[1])
+read_fd, write_fd = os.pipe()
+sys.stdin = os.fdopen(read_fd, "r", encoding="utf-8")
+timer = threading.Timer(2.0, os.write, args=(write_fd, b"\n"))
+timer.start()
+started_at = time.monotonic()
+private_dir, audio_path = voice_module["capture_audio"](manual_stop=True)
+elapsed = time.monotonic() - started_at
+try:
+    with wave.open(str(audio_path), "rb") as audio:
+        assert elapsed >= 1.8
+        assert audio.getnframes() / audio.getframerate() >= 1.8
+finally:
+    timer.join()
+    os.close(write_fd)
+    sys.stdin.close()
     shutil.rmtree(private_dir)
 PY
 if "$repo_dir/bin/grid4x3-voice" parse \
@@ -253,4 +292,4 @@ assert response["text"] == "terminal eleven, protocol test"
 assert response["average_log_probability"] == -0.1
 PY
 
-printf 'PASS voice: slots parser key-noise-guard safe-routing submit-policy local-protocol\n'
+printf 'PASS voice: slots parser key-noise-guard manual-stop safe-routing submit-policy local-protocol\n'
