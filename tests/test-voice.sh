@@ -20,6 +20,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Keep a seed session alive while the grid is created so pane IDs no longer
+# equal pane indexes. tmux layout leaves contain numeric pane IDs.
+tmux -S "$socket" new-session -d -s voice-id-seed -x 200 -y 60 -c "$workspace"
+for _ in {1..4}; do
+    tmux -S "$socket" split-window -h -t voice-id-seed:0 -c "$workspace"
+done
+
 GRID4X3_SOCKET="$socket" \
 GRID4X3_SESSION="$session" \
 GRID4X3_ROOT="$workspace" \
@@ -27,6 +34,7 @@ GRID4X3_START_SIZE=200x60 \
 GRID4X3_NO_ATTACH=1 \
 GRID4X3_SKIP_RESTORE=1 \
     "$repo_dir/bin/grid4x3"
+tmux -S "$socket" kill-session -t voice-id-seed
 
 window_id="$(
     tmux -S "$socket" display-message -p -t "=$session:0" '#{window_id}'

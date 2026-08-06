@@ -51,7 +51,7 @@ ROUTE_PATTERN = re.compile(
 )
 LAYOUT_LEAF_PATTERN = re.compile(
     r"(?P<width>\d+)x(?P<height>\d+),(?P<left>\d+),(?P<top>\d+),"
-    r"(?P<index>\d+)(?=[,}\]])"
+    r"(?P<pane_id>\d+)(?=[,}\]])"
 )
 
 
@@ -62,7 +62,6 @@ class VoiceError(RuntimeError):
 @dataclass(frozen=True)
 class Pane:
     pane_id: str
-    index: int
     left: int
     top: int
     slot: str
@@ -224,24 +223,23 @@ def list_voice_panes(socket_name: str, window: str) -> list[Pane]:
         "-t",
         window,
         "-F",
-        "#{pane_id}\t#{pane_index}\t#{pane_left}\t#{pane_top}\t#{@grid4x3_slot}\t"
+        "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{@grid4x3_slot}\t"
         "#{@grid4x3_agents_sidebar}\t#{pane_current_command}",
         capture=True,
     )
     panes: list[Pane] = []
     for row in output.splitlines():
-        fields = row.split("\t", 6)
-        if len(fields) != 7:
+        fields = row.split("\t", 5)
+        if len(fields) != 6:
             raise VoiceError("tmux returned malformed pane metadata")
         try:
             pane = Pane(
                 pane_id=fields[0],
-                index=int(fields[1]),
-                left=int(fields[2]),
-                top=int(fields[3]),
-                slot=fields[4],
-                sidebar=fields[5],
-                command=fields[6],
+                left=int(fields[1]),
+                top=int(fields[2]),
+                slot=fields[3],
+                sidebar=fields[4],
+                command=fields[5],
             )
         except ValueError as error:
             raise VoiceError("tmux returned invalid pane coordinates") from error
@@ -275,19 +273,22 @@ def assignment_positions(
         capture=True,
     )
     coordinates = {
-        int(match.group("index")): (
+        int(match.group("pane_id")): (
             int(match.group("left")),
             int(match.group("top")),
         )
         for match in LAYOUT_LEAF_PATTERN.finditer(layout)
     }
-    if any(pane.index not in coordinates for pane in panes):
+    pane_numbers = {
+        pane.pane_id: int(pane.pane_id.removeprefix("%")) for pane in panes
+    }
+    if any(number not in coordinates for number in pane_numbers.values()):
         raise VoiceError("could not read the underlying zoomed grid layout")
     return [
         replace(
             pane,
-            left=coordinates[pane.index][0],
-            top=coordinates[pane.index][1],
+            left=coordinates[pane_numbers[pane.pane_id]][0],
+            top=coordinates[pane_numbers[pane.pane_id]][1],
         )
         for pane in panes
     ]
