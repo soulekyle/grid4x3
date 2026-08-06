@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Private local inference service for grid4x3 push-to-talk."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import stat
+import sys
+import time
+from pathlib import Path
+from typing import Any, NoReturn
+
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_AUDIO_BYTES = 64 * 1024 * 1024
+
+
+def fail(message: str) -> NoReturn:
+    print(f"grid4x3-voice-server: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def load_whisper_model(
+    model_name: str,
+    model_dir: Path,
+    device: str,
+    compute_type: str,
+    *,
+    local_files_only: bool,
+) -> Any:
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        fail("faster-whisper is not installed; run 'grid4x3-voice setup'")
+
+    model_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    model_dir.chmod(0o700)
+    try:
+        return WhisperModel(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            download_root=str(model_dir),
+            local_files_only=local_files_only,
+        )
+    except Exception as error:  # faster-whisper exposes backend-specific errors.
+        mode = "load" if local_files_only else "download or load"
+        fail(f"could not {mode} model {model_name!r}: {error}")
+
+
+def receive_json(connection: socket.socket) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > MAX_REQUEST_BYTES:
+            raise ValueError("request is too large")
+        chunks.append(chunk)
+        if b"\n" in chunk:
+            break
+    payload = b"".join(chunks).split(b"\n", 1)[0]
+    value = json.loads(payload.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("request must be a JSON object")
+    return value
+
+
+def send_json(connection: socket.socket, value: dict[str, Any]) -> None:
+    connection.sendall(
+        json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        + b"\n"
+    )
+
+
+def validate_audio_path(raw_path: object) -> Path:
+    if not isinstance(raw_path, str) or not raw_path:
+        raise ValueError("audio_path is required")
+    path = Path(raw_path).resolve(strict=True)
+    details = path.stat()
+    if not stat.S_ISREG(details.st_mode):
+        raise ValueError("audio_path is not a regular file")
+    if details.st_uid != os.getuid():
+        raise ValueError("audio_path is not owned by the current user")
+    if details.st_size <= 0 or details.st_size > MAX_AUDIO_BYTES:
+        raise ValueError("audio file size is outside the accepted range")
+    return path
+
+
+def transcribe(model: Any, request: dict[str, Any]) -> dict[str, Any]:
+    audio_path = validate_audio_path(request.get("audio_path"))
+    language = request.get("language", "en")
+    initial_prompt = request.get("initial_prompt", "")
+    if not isinstance(language, str) or len(language) > 16:
+        raise ValueError("invalid language")
+    if not isinstance(initial_prompt, str) or len(initial_prompt) > 1000:
+        raise ValueError("invalid initial_prompt")
+
+    segments, _ = model.transcribe(
+        str(audio_path),
+        language=language or None,
+        initial_prompt=initial_prompt or None,
+        beam_size=5,
+        condition_on_previous_text=False,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 400},
+    )
+    realized = list(segments)
+    text = " ".join(segment.text.strip() for segment in realized).strip()
+    log_probabilities = [
+        float(segment.avg_logprob)
+        for segment in realized
+        if getattr(segment, "avg_logprob", None) is not None
+    ]
+    average_log_probability = (
+        sum(log_probabilities) / len(log_probabilities)
+        if log_probabilities
+        else None
+    )
+    return {
+        "ok": True,
+        "text": text,
+        "average_log_probability": average_log_probability,
+    }
+
+
+def serve(arguments: argparse.Namespace) -> None:
+    socket_path = Path(arguments.socket)
+    socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    socket_path.parent.chmod(0o700)
+
+    model = load_whisper_model(
+        arguments.model,
+        Path(arguments.model_dir),
+        arguments.device,
+        arguments.compute_type,
+        local_files_only=True,
+    )
+
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(str(socket_path))
+    except OSError as error:
+        fail(f"could not bind local socket {socket_path}: {error}")
+    socket_path.chmod(0o600)
+    listener.listen(4)
+    listener.settimeout(1.0)
+
+    stopping = False
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
+    last_request = time.monotonic()
+    try:
+        while not stopping:
+            if time.monotonic() - last_request >= arguments.idle_timeout:
+                break
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            with connection:
+                try:
+                    request = receive_json(connection)
+                    if request.get("action") == "ping":
+                        response = {"ok": True, "status": "ready"}
+                    elif request.get("action") == "transcribe":
+                        response = transcribe(model, request)
+                    else:
+                        raise ValueError("unsupported action")
+                except Exception as error:
+                    response = {"ok": False, "error": str(error)}
+                try:
+                    send_json(connection, response)
+                except OSError:
+                    # A readiness client may time out while another request is
+                    # transcribing. Its closed connection must not stop the
+                    # local service.
+                    pass
+                last_request = time.monotonic()
+    finally:
+        listener.close()
+        try:
+            if socket_path.is_socket():
+                socket_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--model-dir", required=True)
+    parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    parser.add_argument("--compute-type", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--download-model", action="store_true")
+    mode.add_argument("--serve", action="store_true")
+    parser.add_argument("--socket")
+    parser.add_argument("--idle-timeout", type=int, default=900)
+    return parser.parse_args()
+
+
+def main() -> None:
+    arguments = parse_arguments()
+    if arguments.download_model:
+        load_whisper_model(
+            arguments.model,
+            Path(arguments.model_dir),
+            arguments.device,
+            arguments.compute_type,
+            local_files_only=False,
+        )
+        print(f"Voice model ready: {arguments.model}")
+        return
+    if not arguments.socket:
+        fail("--socket is required with --serve")
+    if arguments.idle_timeout < 30:
+        fail("--idle-timeout must be at least 30 seconds")
+    serve(arguments)
+
+
+if __name__ == "__main__":
+    main()

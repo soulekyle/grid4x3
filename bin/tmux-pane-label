@@ -16,6 +16,7 @@ TMUX = os.environ.get("TMUX_BIN") or shutil.which("tmux")
 # records by prefix rather than by an exact field match during restore.
 LABEL_LINE_TYPE = "grid_label"
 BORDER_LINE_TYPE = "grid_project_border"
+SLOT_LINE_TYPE = "grid_voice_slot"
 ALLOWED_BORDER_COLOURS = {
     "colour33",
     "colour37",
@@ -203,7 +204,7 @@ def save_labels(state_file: Path) -> None:
         "-a",
         "-F",
         "#{session_name}\t#{window_index}\t#{pane_index}\t"
-        "#{@pane_label}\t#{@project_border_colour}",
+        "#{@pane_label}\t#{@project_border_colour}\t#{@grid4x3_slot}",
         socket=socket,
         capture=True,
     )
@@ -212,7 +213,7 @@ def save_labels(state_file: Path) -> None:
     state_file.parent.chmod(0o700)
     with state_file.open("a", encoding="utf-8") as output:
         for row in rows.splitlines():
-            session, window, pane, label, border_colour = row.split("\t", 4)
+            session, window, pane, label, border_colour, slot = row.split("\t", 5)
             if label:
                 output.write(
                     f"{LABEL_LINE_TYPE}\t{encode(session)}\t{window}\t"
@@ -222,6 +223,11 @@ def save_labels(state_file: Path) -> None:
                 output.write(
                     f"{BORDER_LINE_TYPE}\t{encode(session)}\t{window}\t"
                     f"{pane}\t{encode(border_colour)}\n"
+                )
+            if slot in {str(number) for number in range(1, 13)}:
+                output.write(
+                    f"{SLOT_LINE_TYPE}\t{encode(session)}\t{window}\t"
+                    f"{pane}\t{encode(slot)}\n"
                 )
     state_file.chmod(0o600)
 
@@ -249,6 +255,7 @@ def restore_labels(state_file: Path) -> None:
         if len(fields) != 5 or fields[0] not in {
             LABEL_LINE_TYPE,
             BORDER_LINE_TYPE,
+            SLOT_LINE_TYPE,
         }:
             continue
         try:
@@ -284,6 +291,18 @@ def restore_labels(state_file: Path) -> None:
                 "-t",
                 pane_id,
                 "@project_border_colour",
+                value,
+                socket=socket,
+            )
+        elif fields[0] == SLOT_LINE_TYPE and value in {
+            str(number) for number in range(1, 13)
+        }:
+            tmux_command(
+                "set-option",
+                "-p",
+                "-t",
+                pane_id,
+                "@grid4x3_slot",
                 value,
                 socket=socket,
             )

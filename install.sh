@@ -18,6 +18,8 @@ install -m 0755 \
     "$repo_dir/bin/grid4x3-menu" \
     "$repo_dir/bin/grid4x3-project-border" \
     "$repo_dir/bin/grid4x3-project-menu" \
+    "$repo_dir/bin/grid4x3-voice" \
+    "$repo_dir/bin/grid4x3-voice-server" \
     "$repo_dir/bin/tmux-completion-notify" \
     "$repo_dir/bin/tmux-pane-bell" \
     "$repo_dir/bin/tmux-pane-label" \
