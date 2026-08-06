@@ -149,8 +149,8 @@ inference. Override either choice with `--device`, `--model`, or
 `--compute-type`. Model downloads can be several gigabytes; setup displays the
 operation before it begins.
 
-After setup, press `Prefix` + `V` and say a strict destination followed by the
-prompt:
+After setup, press `Prefix` + `V`, say a strict destination followed by the
+prompt, then press `Enter` to transcribe and route it:
 
 ```text
 terminal eleven, review the authentication change and run the tests
@@ -168,12 +168,14 @@ literal. Recognized agent programs (`codex`, `claude`, `gemini`, `aider`, and
 `opencode`) receive Enter automatically. Every other program receives the
 paste without Enter, leaving shell commands inert for review.
 
-The microphone opens only after the shortcut, ignores the key-release noise,
-and closes after sustained speech followed by silence. Start speaking when the
-`Listening` message appears; `Ctrl+C` cancels. A local Unix-socket process keeps
-the model warm for 15 minutes, then exits. Audio uses a private temporary file
-that is deleted after transcription; audio and transcripts are not logged or
-sent over the network. Test capture without routing with:
+The interactive popup opens the microphone only after the shortcut and keeps
+recording until `Enter` is pressed, so keyboard or room noise cannot close it
+early. `Ctrl+C` cancels, and the 45-second safety limit still applies. The
+automatic sustained-speech detector remains available for non-interactive use.
+A local Unix-socket process keeps the model warm for 15 minutes, then exits.
+Audio uses a private temporary file that is deleted after transcription; audio
+and transcripts are not logged or sent over the network. Test capture without
+routing with:
 
 ```bash
 grid4x3-voice check-mic
