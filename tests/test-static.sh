@@ -71,8 +71,13 @@ tmux -L "grid4x3-config-$$" list-keys -T prefix A |
     grep -Fq 'grid4x3-agents overview'
 tmux -L "grid4x3-config-$$" list-keys -T prefix S |
     grep -Fq 'grid4x3-agents toggle-sidebar'
-tmux -L "grid4x3-config-$$" list-keys -T prefix V |
-    grep -Fq 'grid4x3-voice listen'
+voice_binding="$(tmux -L "grid4x3-config-$$" list-keys -T prefix V)"
+grep -Fq "$HOME/.local/bin/grid4x3-voice" <<<"$voice_binding"
+grep -Fq 'listen' <<<"$voice_binding"
+if grep -Eq "\\\$HOME|#\\{HOME\\}|~/" <<<"$voice_binding"; then
+    echo "FAIL static: voice popup retained an unresolved home path" >&2
+    exit 1
+fi
 tmux -L "grid4x3-config-$$" list-keys -T prefix h |
     grep -Fq 'grid4x3-menu'
 tmux -L "grid4x3-config-$$" list-keys -T prefix C-b |
