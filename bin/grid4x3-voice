@@ -20,7 +20,7 @@ import tempfile
 import time
 import wave
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -49,6 +49,10 @@ ROUTE_PATTERN = re.compile(
     r"(?:\s*[,;:.!?-]\s*|\s+)(?P<prompt>\S(?:.*\S)?)\s*$",
     re.IGNORECASE,
 )
+LAYOUT_LEAF_PATTERN = re.compile(
+    r"(?P<width>\d+)x(?P<height>\d+),(?P<left>\d+),(?P<top>\d+),"
+    r"(?P<index>\d+)(?=[,}\]])"
+)
 
 
 class VoiceError(RuntimeError):
@@ -58,6 +62,7 @@ class VoiceError(RuntimeError):
 @dataclass(frozen=True)
 class Pane:
     pane_id: str
+    index: int
     left: int
     top: int
     slot: str
@@ -219,23 +224,24 @@ def list_voice_panes(socket_name: str, window: str) -> list[Pane]:
         "-t",
         window,
         "-F",
-        "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{@grid4x3_slot}\t"
+        "#{pane_id}\t#{pane_index}\t#{pane_left}\t#{pane_top}\t#{@grid4x3_slot}\t"
         "#{@grid4x3_agents_sidebar}\t#{pane_current_command}",
         capture=True,
     )
     panes: list[Pane] = []
     for row in output.splitlines():
-        fields = row.split("\t", 5)
-        if len(fields) != 6:
+        fields = row.split("\t", 6)
+        if len(fields) != 7:
             raise VoiceError("tmux returned malformed pane metadata")
         try:
             pane = Pane(
                 pane_id=fields[0],
-                left=int(fields[1]),
-                top=int(fields[2]),
-                slot=fields[3],
-                sidebar=fields[4],
-                command=fields[5],
+                index=int(fields[1]),
+                left=int(fields[2]),
+                top=int(fields[3]),
+                slot=fields[4],
+                sidebar=fields[5],
+                command=fields[6],
             )
         except ValueError as error:
             raise VoiceError("tmux returned invalid pane coordinates") from error
@@ -244,19 +250,64 @@ def list_voice_panes(socket_name: str, window: str) -> list[Pane]:
     return panes
 
 
+def assignment_positions(
+    socket_name: str, window: str, panes: list[Pane]
+) -> list[Pane]:
+    zoomed = tmux_command(
+        socket_name,
+        "display-message",
+        "-p",
+        "-t",
+        window,
+        "#{window_zoomed_flag}",
+        capture=True,
+    )
+    if zoomed != "1":
+        return panes
+
+    layout = tmux_command(
+        socket_name,
+        "display-message",
+        "-p",
+        "-t",
+        window,
+        "#{window_layout}",
+        capture=True,
+    )
+    coordinates = {
+        int(match.group("index")): (
+            int(match.group("left")),
+            int(match.group("top")),
+        )
+        for match in LAYOUT_LEAF_PATTERN.finditer(layout)
+    }
+    if any(pane.index not in coordinates for pane in panes):
+        raise VoiceError("could not read the underlying zoomed grid layout")
+    return [
+        replace(
+            pane,
+            left=coordinates[pane.index][0],
+            top=coordinates[pane.index][1],
+        )
+        for pane in panes
+    ]
+
+
 def ensure_slots(socket_name: str, window: str) -> list[Pane]:
     panes = list_voice_panes(socket_name, window)
     if len(panes) != 12:
         raise VoiceError(
             f"voice routing requires exactly 12 grid panes; found {len(panes)}"
         )
-    if len({pane.left for pane in panes}) != 4 or len({pane.top for pane in panes}) != 3:
-        raise VoiceError("voice routing requires the four-column by three-row layout")
-
     expected = {str(number) for number in range(1, 13)}
     assigned = {pane.slot for pane in panes}
-    if assigned != expected or len({pane.slot for pane in panes}) != 12:
-        ordered = sorted(panes, key=lambda pane: (pane.top, pane.left))
+    if assigned != expected:
+        positioned = assignment_positions(socket_name, window, panes)
+        if len({pane.left for pane in positioned}) != 4 or len(
+            {pane.top for pane in positioned}
+        ) != 3:
+            raise VoiceError("voice routing requires the four-column by three-row layout")
+        ordered = sorted(positioned, key=lambda pane: (pane.top, pane.left))
         for slot, pane in enumerate(ordered, start=1):
             tmux_command(
                 socket_name,
