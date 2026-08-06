@@ -52,6 +52,60 @@ if "$repo_dir/bin/grid4x3-voice" parse \
     echo "FAIL voice: out-of-range terminal was accepted" >&2
     exit 1
 fi
+
+# Physical shortcut clicks happen immediately after opening the popup. They
+# must be ignored during the key-release guard, and later isolated clicks must
+# not satisfy the sustained-speech gate.
+python3 - "$repo_dir/bin/grid4x3-voice" <<'PY'
+import runpy
+import sys
+
+voice = runpy.run_path(sys.argv[1])
+should_start = voice["should_start_speech"]
+
+assert not should_start(0.2, [True] * 20, 0.6, 9)
+assert not should_start(0.8, [True] * 4 + [False] * 16, 0.6, 9)
+assert should_start(0.8, [False] * 8 + [True] * 12, 0.6, 9)
+PY
+
+cat >"$test_dir/fake-ffmpeg" <<'PY'
+#!/usr/bin/env python3
+import os
+import struct
+import time
+
+
+def frame(level):
+    return struct.pack("<h", level) * 320
+
+for level, count in ((2400, 15), (0, 25), (2400, 15), (0, 15)):
+    for _ in range(count):
+        os.write(1, frame(level))
+        time.sleep(0.02)
+PY
+chmod 0755 "$test_dir/fake-ffmpeg"
+GRID4X3_VOICE_FFMPEG="$test_dir/fake-ffmpeg" \
+GRID4X3_VOICE_RUNTIME_DIR="$test_dir/runtime" \
+GRID4X3_VOICE_START_GRACE=0.6 \
+GRID4X3_VOICE_START_TIMEOUT=2 \
+GRID4X3_VOICE_MAX_SECONDS=4 \
+GRID4X3_VOICE_END_SILENCE=0.2 \
+GRID4X3_VOICE_MIN_SPEECH=0.18 \
+GRID4X3_VOICE_RMS_THRESHOLD=1000 \
+python3 - "$repo_dir/bin/grid4x3-voice" <<'PY'
+import runpy
+import shutil
+import sys
+import wave
+
+voice_module = runpy.run_path(sys.argv[1])
+private_dir, audio_path = voice_module["capture_audio"]()
+try:
+    with wave.open(str(audio_path), "rb") as audio:
+        assert audio.getnframes() / audio.getframerate() >= 1.0
+finally:
+    shutil.rmtree(private_dir)
+PY
 if "$repo_dir/bin/grid4x3-voice" parse \
     'run this without a terminal' >/dev/null 2>&1; then
     echo "FAIL voice: destination-free transcript was accepted" >&2
@@ -199,4 +253,4 @@ assert response["text"] == "terminal eleven, protocol test"
 assert response["average_log_probability"] == -0.1
 PY
 
-printf 'PASS voice: slots parser safe-routing submit-policy local-protocol\n'
+printf 'PASS voice: slots parser key-noise-guard safe-routing submit-policy local-protocol\n'
