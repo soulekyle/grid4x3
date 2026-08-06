@@ -113,9 +113,12 @@ sleep 0.1
 tmux -S "$socket" capture-pane -p -t "$pane_eleven" |
     grep -Fq 'inspect the current diff'
 
-# A missing or corrupt slot is repaired by current visual order without adding,
-# removing, selecting, zooming, or resizing panes.
-tmux -S "$socket" resize-pane -Z -t "$active_before"
+# A missing or corrupt slot is repaired from the underlying visual layout even
+# when a non-top-left pane is zoomed. Focus, zoom, IDs, and layout stay intact.
+tmux -S "$socket" resize-pane -Z -t "$pane_twelve"
+zoomed_active="$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
+)"
 [[ "$(
     tmux -S "$socket" display-message -p -t "$window_id" '#{window_zoomed_flag}'
 )" == "1" ]]
@@ -126,14 +129,14 @@ tmux -S "$socket" set-option -pu -t "$pane_eleven" @grid4x3_slot
 )" == "11" ]]
 [[ "$(
     tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
-)" == "$active_before" ]]
+)" == "$zoomed_active" ]]
 [[ "$(
     tmux -S "$socket" display-message -p -t "$window_id" '#{window_layout}'
 )" == "$layout_before" ]]
 [[ "$(
     tmux -S "$socket" display-message -p -t "$window_id" '#{window_zoomed_flag}'
 )" == "1" ]]
-tmux -S "$socket" resize-pane -Z -t "$active_before"
+tmux -S "$socket" resize-pane -Z -t "$zoomed_active"
 
 # Exercise the private Unix-socket protocol with a synthetic model module. No
 # network, microphone, or real model weights are involved in this test.
