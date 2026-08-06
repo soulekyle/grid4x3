@@ -74,6 +74,14 @@ tmux -L "grid4x3-config-$$" list-keys -T prefix S |
 voice_binding="$(tmux -L "grid4x3-config-$$" list-keys -T prefix V)"
 grep -Fq "$HOME/.local/bin/grid4x3-voice" <<<"$voice_binding"
 grep -Fq 'listen' <<<"$voice_binding"
+grep -Fq -- "\$(tmux display-message -p '#{socket_path}')" \
+    <<<"$voice_binding"
+grep -Fq -- "\$(tmux display-message -p '#{window_id}')" \
+    <<<"$voice_binding"
+if grep -Fq -- '-c "#{client_tty}"' <<<"$voice_binding"; then
+    echo "FAIL static: voice popup retained an unexpanded client target" >&2
+    exit 1
+fi
 if grep -Eq "\\\$HOME|#\\{HOME\\}|~/" <<<"$voice_binding"; then
     echo "FAIL static: voice popup retained an unresolved home path" >&2
     exit 1
