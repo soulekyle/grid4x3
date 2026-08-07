@@ -172,6 +172,7 @@ done
 
 IFS=$'\t' read -r _top _left pane_eleven _slot <<<"${ordered_panes[10]}"
 IFS=$'\t' read -r _top _left pane_twelve _slot <<<"${ordered_panes[11]}"
+IFS=$'\t' read -r _top _left pane_one _slot <<<"${ordered_panes[0]}"
 active_before="$(
     tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
 )"
@@ -185,6 +186,78 @@ install -m 0755 /bin/cat "$test_dir/codex"
 tmux -S "$socket" respawn-pane -k -t "$pane_eleven" "$test_dir/codex"
 tmux -S "$socket" select-pane -t "$pane_eleven" -T 'builder | release review'
 sleep 0.1
+
+# Jarvis controls map spoken tmux actions to explicit state transitions. Zoom
+# is idempotent, focus preserves the current zoom mode, grid view only unzooms,
+# and no pane process or underlying layout is replaced.
+processes_before_controls="$(
+    tmux -S "$socket" list-panes -t "$window_id" -F '#{pane_id}\t#{pane_pid}' |
+        sort
+)"
+"$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'enlarge terminal release review' >/dev/null
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" \
+        $'#{pane_id}\t#{window_zoomed_flag}'
+)" == "$pane_eleven"$'\t1' ]]
+"$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'zoom terminal eleven' >/dev/null
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" \
+        $'#{pane_id}\t#{window_zoomed_flag}'
+)" == "$pane_eleven"$'\t1' ]]
+"$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'focus terminal twelve' >/dev/null
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" \
+        $'#{pane_id}\t#{window_zoomed_flag}'
+)" == "$pane_twelve"$'\t1' ]]
+"$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'grid view' >/dev/null
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" \
+        $'#{pane_id}\t#{window_zoomed_flag}'
+)" == "$pane_twelve"$'\t0' ]]
+"$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'focus terminal one' >/dev/null
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
+)" == "$pane_one" ]]
+
+if "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'enlarge terminal thirteen' >/dev/null 2>&1; then
+    echo "FAIL voice: out-of-range tmux control was accepted" >&2
+    exit 1
+fi
+if "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'rename terminal twelve to release review' >/dev/null 2>&1; then
+    echo "FAIL voice: duplicate voice title was accepted" >&2
+    exit 1
+fi
+
+"$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'change the title of terminal twelve to deployment shell' >/dev/null
+[[ "$(
+    tmux -S "$socket" show-options -pqv -t "$pane_twelve" @pane_label
+)" == 'deployment shell' ]]
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$pane_twelve" '#{pane_title}'
+)" == 'deployment shell' ]]
+"$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'clear title terminal deployment shell' >/dev/null
+[[ -z "$(
+    tmux -S "$socket" show-options -pqv -t "$pane_twelve" @pane_label
+)" ]]
+tmux -S "$socket" select-pane -t "$pane_twelve" -T 'shell fixture'
+tmux -S "$socket" select-pane -t "$active_before"
+[[ "$(
+    tmux -S "$socket" display-message -p -t "$window_id" '#{window_layout}'
+)" == "$layout_before" ]]
+[[ "$(
+    tmux -S "$socket" list-panes -t "$window_id" -F '#{pane_id}\t#{pane_pid}' |
+        sort
+)" == "$processes_before_controls" ]]
+
 literal_prompt="terminal eleven, run \$(touch x) and \`touch y\`"
 GRID4X3_VOICE_AGENT_COMMANDS=codex \
     "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
@@ -414,4 +487,4 @@ PY
 grep -Fq -- '/reply.wav' "$test_dir/player-call"
 [[ ! -e "$speech_active_file" ]]
 
-printf 'PASS voice: slots title-parser safe-routing voice-handoff local-stt-and-tts-protocols\n'
+printf 'PASS voice: slots titles tmux-controls safe-routing voice-handoff local-stt-and-tts-protocols\n'

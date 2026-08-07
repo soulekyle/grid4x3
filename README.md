@@ -185,6 +185,25 @@ terminal eleven, review the authentication change and run the tests
 terminal release review, summarize the current diff
 ```
 
+Jarvis can also perform a small, deterministic set of tmux controls. These
+phrases operate on a terminal number or exact title using tmux directly:
+
+```text
+enlarge terminal grid4x3 updates
+focus terminal eleven
+grid view
+change the title of terminal eleven to release review
+clear title terminal release review
+```
+
+`enlarge` is the voice equivalent of selecting that pane and pressing
+`Prefix` + `z`; repeating it leaves the pane enlarged. `focus` selects the pane
+without changing whether the window is currently enlarged, and `grid view`
+returns an enlarged window to the full grid. Rename and clear-title commands
+use the persistent pane-label metadata, so the new title remains compatible
+with title routing and optional Resurrect checkpoints. Duplicate spoken titles
+are rejected.
+
 The twelve terminal numbers are assigned in visual reading order and stored as
 hidden pane metadata, so voice routing remains stable without adding `T1`
 through `T12` labels to the pane borders. The assignment is included in
@@ -201,6 +220,11 @@ punctuation and shell metacharacters are literal. Recognized agent programs
 (`codex`, `claude`, `gemini`, `aider`, and `opencode`) receive Enter
 automatically. Every other program receives the paste without Enter, leaving
 dictated shell commands inert for review.
+
+The tmux-control grammar does not execute arbitrary shell commands, inject raw
+key sequences, create or kill panes, or restart pane processes. Transcripts
+outside the documented control phrases continue through the normal guarded
+agent-routing parser.
 
 A spoken request to a recognized agent includes a one-time instruction to send
 one short completion summary to `grid4x3-voice say`. The agent writes that

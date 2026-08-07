@@ -87,6 +87,60 @@ TITLE_ROUTE_PATTERN = re.compile(
     r"\s*[,;:]\s*(?P<prompt>\S(?:.*\S)?)\s*$",
     re.IGNORECASE,
 )
+CONTROL_NUMBER_DESTINATION_PATTERN = re.compile(
+    r"^\s*(?:terminal|pane)\s+(?:number\s+)?"
+    r"(?P<number>\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen)"
+    r"\s*[,;:.!?-]?\s*$",
+    re.IGNORECASE,
+)
+CONTROL_TITLE_DESTINATION_PATTERN = re.compile(
+    r"^\s*(?:terminal|pane)\s+(?P<title>\S(?:.*?\S)?)\s*[,;:.!?-]?\s*$",
+    re.IGNORECASE,
+)
+GRID_CONTROL_PATTERN = re.compile(
+    r"^\s*(?:grid(?:\s+view)?|show(?:\s+the)?\s+grid|"
+    r"return\s+to(?:\s+the)?\s+grid(?:\s+view)?|"
+    r"go\s+to(?:\s+the)?\s+grid(?:\s+view)?|unzoom|zoom\s+out)\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+ZOOM_CONTROL_PATTERN = re.compile(
+    r"^\s*(?:enlarge|maximize|maximise|zoom(?:\s+in\s+on)?)\s+"
+    r"(?P<destination>(?:terminal|pane)\s+.+?)\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+FOCUS_CONTROL_PATTERN = re.compile(
+    r"^\s*(?:focus|select|go\s+to)\s+"
+    r"(?P<destination>(?:terminal|pane)\s+.+?)\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+RENAME_CONTROL_PATTERNS = (
+    re.compile(
+        r"^\s*(?:rename|retitle|title)\s+"
+        r"(?P<destination>(?:terminal|pane)\s+.+)\s+(?:to|as)\s+"
+        r"(?P<label>\S(?:.*?\S)?)\s*[.!?]?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*change\s+(?:the\s+)?(?:title|name|label)"
+        r"(?:\s+(?:of|for))?\s+"
+        r"(?P<destination>(?:terminal|pane)\s+.+)\s+to\s+"
+        r"(?P<label>\S(?:.*?\S)?)\s*[.!?]?\s*$",
+        re.IGNORECASE,
+    ),
+)
+CLEAR_TITLE_CONTROL_PATTERNS = (
+    re.compile(
+        r"^\s*clear\s+(?:the\s+)?(?:title|name|label)"
+        r"(?:\s+(?:of|for))?\s+"
+        r"(?P<destination>(?:terminal|pane)\s+.+?)\s*[.!?]?\s*$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*clear\s+(?P<destination>(?:terminal|pane)\s+.+?)"
+        r"(?:'s)?\s+(?:title|name|label)\s*[.!?]?\s*$",
+        re.IGNORECASE,
+    ),
+)
 LAYOUT_LEAF_PATTERN = re.compile(
     r"(?P<width>\d+)x(?P<height>\d+),(?P<left>\d+),(?P<top>\d+),"
     r"(?P<pane_id>\d+)(?=[,}\]])"
@@ -121,6 +175,13 @@ class VoiceConfig:
     wake_threshold: float = 0.5
     wake_vad_threshold: float = 0.35
     tts_voice: str = DEFAULT_TTS_VOICE
+
+
+@dataclass(frozen=True)
+class VoiceControl:
+    action: str
+    destination: str = ""
+    label: str = ""
 
 
 def fail(message: str) -> NoReturn:
@@ -485,6 +546,176 @@ def resolve_destination(destination: int | str, panes: list[Pane]) -> Pane:
     return matches[0]
 
 
+def parse_control_destination(value: str) -> int | str:
+    number_match = CONTROL_NUMBER_DESTINATION_PATTERN.fullmatch(value)
+    if number_match:
+        raw_number = number_match.group("number").lower()
+        number = int(raw_number) if raw_number.isdigit() else NUMBER_WORDS[raw_number]
+        if not 1 <= number <= 12:
+            raise VoiceError("terminal destination must be between 1 and 12")
+        return number
+
+    title_match = CONTROL_TITLE_DESTINATION_PATTERN.fullmatch(value)
+    if not title_match:
+        raise VoiceError("the control destination must begin with terminal or pane")
+    title = normalize_title(title_match.group("title"))
+    if not title:
+        raise VoiceError("the spoken terminal title is empty")
+    return title
+
+
+def parse_voice_control(transcript: str) -> VoiceControl | None:
+    if GRID_CONTROL_PATTERN.fullmatch(transcript):
+        return VoiceControl("grid")
+
+    for pattern in RENAME_CONTROL_PATTERNS:
+        match = pattern.fullmatch(transcript)
+        if match:
+            label = match.group("label").strip().rstrip(" .!?")
+            if not label:
+                raise VoiceError("the new terminal title is empty")
+            return VoiceControl("rename", match.group("destination"), label)
+
+    for pattern in CLEAR_TITLE_CONTROL_PATTERNS:
+        match = pattern.fullmatch(transcript)
+        if match:
+            return VoiceControl("clear-title", match.group("destination"))
+
+    zoom_match = ZOOM_CONTROL_PATTERN.fullmatch(transcript)
+    if zoom_match:
+        return VoiceControl("zoom", zoom_match.group("destination"))
+
+    focus_match = FOCUS_CONTROL_PATTERN.fullmatch(transcript)
+    if focus_match:
+        return VoiceControl("focus", focus_match.group("destination"))
+
+    return None
+
+
+def pane_label_path() -> Path:
+    override = os.environ.get("GRID4X3_PANE_LABEL")
+    candidates = (
+        [Path(override)]
+        if override
+        else [
+            Path(__file__).with_name("tmux-pane-label"),
+            Path(__file__).with_name("executable_tmux-pane-label"),
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file() and (
+            os.access(candidate, os.X_OK)
+            or candidate.name == "executable_tmux-pane-label"
+        ):
+            return candidate
+    raise VoiceError("tmux-pane-label is missing or not executable")
+
+
+def update_pane_label(socket_name: str, pane_id: str, action: str, label: str = "") -> None:
+    helper = pane_label_path()
+    command = (
+        [str(helper)]
+        if os.access(helper, os.X_OK)
+        else [sys.executable, str(helper)]
+    )
+    command.extend([action, socket_name, pane_id])
+    if action == "set":
+        command.append(label)
+    result = subprocess.run(
+        command,
+        check=False,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()
+        raise VoiceError(detail[-1] if detail else "tmux-pane-label failed")
+
+
+def window_focus_state(socket_name: str, window: str) -> tuple[str, bool]:
+    output = tmux_command(
+        socket_name,
+        "display-message",
+        "-p",
+        "-t",
+        window,
+        "#{pane_id}\t#{window_zoomed_flag}",
+        capture=True,
+    )
+    try:
+        pane_id, zoomed = output.split("\t", 1)
+    except ValueError as error:
+        raise VoiceError("tmux returned malformed window state") from error
+    return pane_id, zoomed == "1"
+
+
+def focus_pane(socket_name: str, window: str, target: Pane, zoom: bool) -> None:
+    active_pane, is_zoomed = window_focus_state(socket_name, window)
+    if is_zoomed and active_pane == target.pane_id and zoom:
+        return
+    if is_zoomed:
+        tmux_command(socket_name, "resize-pane", "-Z", "-t", active_pane)
+    tmux_command(socket_name, "select-pane", "-t", target.pane_id)
+    if zoom or is_zoomed:
+        tmux_command(socket_name, "resize-pane", "-Z", "-t", target.pane_id)
+
+
+def pane_receipt_name(pane: Pane) -> str:
+    label = pane.label.strip()
+    if label:
+        return f"terminal {pane.slot} ({label})"
+    return f"terminal {pane.slot}"
+
+
+def run_voice_control(
+    socket_name: str, window: str, control: VoiceControl
+) -> str:
+    if control.action == "grid":
+        active_pane, is_zoomed = window_focus_state(socket_name, window)
+        if is_zoomed:
+            tmux_command(socket_name, "resize-pane", "-Z", "-t", active_pane)
+            receipt = "Grid view restored"
+        else:
+            receipt = "Grid view is already open"
+        tmux_command(socket_name, "display-message", "-t", window, receipt)
+        return receipt
+
+    panes = ensure_slots(socket_name, window)
+    destination = parse_control_destination(control.destination)
+    target = resolve_destination(destination, panes)
+    target_name = pane_receipt_name(target)
+
+    if control.action == "zoom":
+        focus_pane(socket_name, window, target, zoom=True)
+        receipt = f"Enlarged {target_name}"
+    elif control.action == "focus":
+        focus_pane(socket_name, window, target, zoom=False)
+        receipt = f"Focused {target_name}"
+    elif control.action == "rename":
+        normalized_label = normalize_title(control.label)
+        if not normalized_label:
+            raise VoiceError("the new terminal title is empty")
+        duplicates = [
+            pane
+            for pane in panes
+            if pane.pane_id != target.pane_id
+            and normalized_label in pane_title_aliases(pane)
+        ]
+        if duplicates:
+            raise VoiceError(f"terminal title '{normalized_label}' is already in use")
+        update_pane_label(socket_name, target.pane_id, "set", control.label)
+        receipt = f"Renamed terminal {target.slot} to {control.label}"
+    elif control.action == "clear-title":
+        update_pane_label(socket_name, target.pane_id, "clear")
+        receipt = f"Cleared the title of terminal {target.slot}"
+    else:
+        raise VoiceError("unknown Jarvis control")
+
+    tmux_command(socket_name, "display-message", "-t", window, receipt)
+    return receipt
+
+
 def parse_title_prefix(transcript: str, panes: list[Pane]) -> tuple[str, str]:
     prefix = re.match(r"^\s*(?:terminal|pane)\s+", transcript, re.IGNORECASE)
     if not prefix:
@@ -586,6 +817,23 @@ def route_transcript(
         )
     tmux_command(socket_name, "display-message", "-t", window, receipt)
     return receipt
+
+
+def dispatch_transcript(
+    socket_name: str,
+    window: str,
+    transcript: str,
+    request_voice_reply: bool = False,
+) -> str:
+    control = parse_voice_control(transcript)
+    if control is not None:
+        return run_voice_control(socket_name, window, control)
+    return route_transcript(
+        socket_name,
+        window,
+        transcript,
+        request_voice_reply=request_voice_reply,
+    )
 
 
 def frame_rms(frame: bytes) -> int:
@@ -1052,7 +1300,7 @@ def wake_daemon(socket_name: str, window: str) -> None:
                         }
                     )
                     transcript = transcribe_audio(audio_path, title_hints)
-                    route_transcript(
+                    dispatch_transcript(
                         socket_name,
                         window,
                         transcript,
@@ -1820,7 +2068,7 @@ def listen(socket_name: str, window: str) -> None:
             )
             transcript = transcribe_audio(audio_path, title_hints)
         print(f"Heard: {transcript}", flush=True)
-        receipt = route_transcript(
+        receipt = dispatch_transcript(
             socket_name, window, transcript, request_voice_reply=True
         )
         print(receipt, flush=True)
@@ -1951,7 +2199,7 @@ def main() -> None:
                 print(f"Assigned {len(panes)} terminal slots")
             elif arguments.action == "route":
                 print(
-                    route_transcript(
+                    dispatch_transcript(
                         arguments.socket,
                         arguments.window,
                         arguments.transcript,
