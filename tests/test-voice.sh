@@ -10,6 +10,11 @@ marker_one="$workspace/x"
 marker_two="$workspace/y"
 mkdir -p "$workspace"
 
+if "$repo_dir/bin/grid4x3-voice" setup-conversation >/dev/null 2>&1; then
+    echo "FAIL voice: PersonaPlex setup skipped explicit license acknowledgement" >&2
+    exit 1
+fi
+
 cleanup() {
     if [[ -n "${server_pid:-}" ]]; then
         kill "$server_pid" >/dev/null 2>&1 || true
@@ -90,6 +95,140 @@ for unsafe in (
     else:
         raise AssertionError(f"unsafe speech was accepted: {unsafe}")
 PY
+
+# The headless PersonaPlex client keeps model audio separate from the trusted
+# Whisper command path. Its segmenter emits only private 16 kHz utterances and
+# resets whenever model playback could echo into the microphone.
+python3 - "$repo_dir/bin/grid4x3-personaplex" <<'PY'
+import runpy
+import struct
+import sys
+
+bridge = runpy.run_path(sys.argv[1])
+Segmenter = bridge["UtteranceSegmenter"]
+resample = bridge["resample_command_frame"]
+
+silence = struct.pack("<h", 0) * 480
+speech = struct.pack("<h", 2400) * 480
+assert len(resample(speech)) == 640
+
+segmenter = Segmenter(threshold=650, end_silence_seconds=0.12, maximum_seconds=2)
+realized = None
+for frame in [silence] * 8 + [speech] * 10 + [silence] * 8:
+    emitted = segmenter.feed(frame)
+    if emitted is not None:
+        realized = emitted
+assert realized is not None and len(realized) > 640 * 10
+
+segmenter.feed(speech)
+segmenter.feed(speech)
+segmenter.feed(speech, suppress=True)
+assert segmenter.frames == []
+assert segmenter.voiced_frames == 0
+PY
+
+# Preserve the cache-facing .safetensors filenames while validating their
+# resolved Hugging Face blob targets. NVIDIA dispatches by filename suffix.
+python3 - "$repo_dir/bin/grid4x3-voice" "$test_dir" <<'PY'
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[2]) / "manifest-fixture"
+os.environ["GRID4X3_VOICE_DATA_DIR"] = str(root / "data")
+voice = runpy.run_path(sys.argv[1])
+personaplex = root / "data/personaplex"
+snapshot = root / "snapshot"
+blobs = root / "blobs"
+voices = personaplex / "voices"
+for directory in (personaplex, snapshot, blobs, voices):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+for name in ("model-blob", "mimi-blob", "config.json", "tokenizer.model"):
+    path = blobs / name
+    path.write_bytes(b"fixture")
+    path.chmod(0o600)
+(snapshot / "model.safetensors").symlink_to(blobs / "model-blob")
+(snapshot / "mimi.safetensors").symlink_to(blobs / "mimi-blob")
+(voices / "NATM1.pt").write_bytes(b"voice")
+(voices / "NATM1.pt").chmod(0o600)
+manifest = {
+    "repo": voice["PERSONAPLEX_REPO"],
+    "revision": voice["PERSONAPLEX_REVISION"],
+    "voice": "NATM1.pt",
+    "config": str(blobs / "config.json"),
+    "model": str(snapshot / "model.safetensors"),
+    "mimi": str(snapshot / "mimi.safetensors"),
+    "tokenizer": str(blobs / "tokenizer.model"),
+    "voice_dir": str(voices),
+}
+manifest_path = personaplex / "manifest.json"
+manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+manifest_path.chmod(0o600)
+config = voice["VoiceConfig"](
+    "large-v3",
+    "cuda",
+    "float16",
+    "en",
+    "fixture",
+    conversation_enabled=True,
+)
+loaded = voice["load_personaplex_manifest"](config)
+assert loaded["model"].endswith("model.safetensors")
+assert loaded["mimi"].endswith("mimi.safetensors")
+
+started = []
+function_globals = voice["transcribe_audio"].__globals__
+function_globals["load_config"] = lambda: config
+function_globals["start_server"] = lambda _config: (_ for _ in ()).throw(
+    AssertionError("conversation used GPU Whisper")
+)
+function_globals["start_conversation_asr_server"] = lambda: started.append("cpu")
+
+def request(payload, timeout=180.0, *, server_socket=None):
+    assert payload["action"] == "transcribe"
+    assert server_socket.name == "conversation-asr.sock"
+    return {"ok": True, "text": "grid view"}
+
+function_globals["request_server"] = request
+assert voice["transcribe_audio"](
+    root / "fixture.wav", announce=False, conversation=True
+) == "grid view"
+assert started == ["cpu"]
+PY
+
+# Grid4x3's wrapper must override even an upstream wildcard host request and
+# must reject PersonaPlex's optional public tunnel before importing the model.
+mkdir -p "$test_dir/fake-personaplex/aiohttp" "$test_dir/fake-personaplex/moshi"
+cat >"$test_dir/fake-personaplex/aiohttp/__init__.py" <<'PY'
+from . import web
+PY
+cat >"$test_dir/fake-personaplex/aiohttp/web.py" <<'PY'
+import os
+
+def run_app(app, *args, **kwargs):
+    with open(os.environ["GRID4X3_TEST_BIND"], "w", encoding="utf-8") as output:
+        output.write(kwargs.get("host", "missing"))
+PY
+cat >"$test_dir/fake-personaplex/moshi/__init__.py" <<'PY'
+PY
+cat >"$test_dir/fake-personaplex/moshi/server.py" <<'PY'
+from aiohttp import web
+
+web.run_app(object(), host="0.0.0.0", port=8998)
+PY
+GRID4X3_TEST_BIND="$test_dir/personaplex-bind" \
+PYTHONPATH="$test_dir/fake-personaplex" \
+    python3 "$repo_dir/bin/grid4x3-personaplex-server" \
+    --host 0.0.0.0 --port 8998
+[[ "$(<"$test_dir/personaplex-bind")" == "127.0.0.1" ]]
+if PYTHONPATH="$test_dir/fake-personaplex" \
+    python3 "$repo_dir/bin/grid4x3-personaplex-server" \
+    --gradio-tunnel >/dev/null 2>&1; then
+    echo "FAIL voice: public PersonaPlex tunnel was accepted" >&2
+    exit 1
+fi
 
 cat >"$test_dir/fake-ffmpeg" <<'PY'
 #!/usr/bin/env python3
@@ -258,6 +397,57 @@ tmux -S "$socket" select-pane -t "$active_before"
         sort
 )" == "$processes_before_controls" ]]
 
+# Conversation commands are transcribed by the trusted Whisper path, never by
+# PersonaPlex model text. The hidden route accepts only a private runtime WAV,
+# includes the guarded Piper completion handoff, and handles a local stop phrase
+# without touching tmux. The conversation client separately suppresses model
+# audio while that Piper marker is active.
+conversation_runtime="$test_dir/conversation-runtime"
+mkdir -m 0700 "$conversation_runtime"
+conversation_audio="$conversation_runtime/utterance.wav"
+python3 - "$conversation_audio" <<'PY'
+import sys
+import wave
+
+with wave.open(sys.argv[1], "wb") as output:
+    output.setnchannels(1)
+    output.setsampwidth(2)
+    output.setframerate(16000)
+    output.writeframes(b"\x00\x00" * 1600)
+PY
+chmod 0600 "$conversation_audio"
+cp "$conversation_audio" "$test_dir/audio-outside-runtime.wav"
+chmod 0600 "$test_dir/audio-outside-runtime.wav"
+tmux -S "$socket" respawn-pane -k -t "$pane_eleven" "$test_dir/codex"
+tmux -S "$socket" select-pane -t "$pane_eleven" -T 'builder | release review'
+conversation_receipt="$(
+    GRID4X3_VOICE_RUNTIME_DIR="$conversation_runtime" \
+    GRID4X3_VOICE_TEST_TRANSCRIPT='terminal release review, conversational prompt' \
+    GRID4X3_VOICE_AGENT_COMMANDS=codex \
+        "$repo_dir/bin/grid4x3-voice" conversation-route-audio \
+        "$socket" "$window_id" "$conversation_audio"
+)"
+[[ "$conversation_receipt" == "CONTINUE" ]]
+sleep 0.1
+conversation_capture="$(tmux -S "$socket" capture-pane -p -t "$pane_eleven")"
+grep -Fq 'conversational prompt' <<<"$conversation_capture"
+grep -Fq 'grid4x3-voice say' <<<"$conversation_capture"
+stop_receipt="$(
+    GRID4X3_VOICE_RUNTIME_DIR="$conversation_runtime" \
+    GRID4X3_VOICE_TEST_TRANSCRIPT='Goodbye Jarvis' \
+        "$repo_dir/bin/grid4x3-voice" conversation-route-audio \
+        "$socket" "$window_id" "$conversation_audio"
+)"
+[[ "$stop_receipt" == "STOP" ]]
+if GRID4X3_VOICE_RUNTIME_DIR="$conversation_runtime" \
+    GRID4X3_VOICE_TEST_TRANSCRIPT='grid view' \
+    "$repo_dir/bin/grid4x3-voice" conversation-route-audio \
+    "$socket" "$window_id" "$test_dir/audio-outside-runtime.wav" \
+    >/dev/null 2>&1; then
+    echo "FAIL voice: conversation accepted audio outside its private runtime" >&2
+    exit 1
+fi
+
 literal_prompt="terminal eleven, run \$(touch x) and \`touch y\`"
 GRID4X3_VOICE_AGENT_COMMANDS=codex \
     "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
@@ -406,7 +596,19 @@ response = json.loads(client.makefile("rb").readline())
 assert response["ok"] is True
 assert response["text"] == "terminal eleven, protocol test"
 assert response["average_log_probability"] == -0.1
+client.close()
+shutdown = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+shutdown.connect(sys.argv[1])
+shutdown.sendall(json.dumps({"action": "shutdown"}).encode("utf-8") + b"\n")
+assert json.loads(shutdown.makefile("rb").readline()) == {
+    "ok": True,
+    "status": "stopping",
+}
+shutdown.close()
 PY
+wait "$server_pid"
+server_pid=""
+[[ ! -e "$server_socket" ]]
 
 # Exercise the separate Piper broker with a synthetic voice and player. Text is
 # delivered only over a private Unix socket, and the wake-suspension marker is

@@ -46,7 +46,7 @@ def load_whisper_model(
             download_root=str(model_dir),
             local_files_only=local_files_only,
         )
-    except Exception as error:  # faster-whisper exposes backend-specific errors.
+    except Exception as error:  # noqa: BLE001 - backend exceptions vary.
         mode = "load" if local_files_only else "download or load"
         fail(f"could not {mode} model {model_name!r}: {error}")
 
@@ -67,7 +67,7 @@ def receive_json(connection: socket.socket) -> dict[str, Any]:
     payload = b"".join(chunks).split(b"\n", 1)[0]
     value = json.loads(payload.decode("utf-8"))
     if not isinstance(value, dict):
-        raise ValueError("request must be a JSON object")
+        raise TypeError("request must be a JSON object")
     return value
 
 
@@ -176,11 +176,14 @@ def serve(arguments: argparse.Namespace) -> None:
                     request = receive_json(connection)
                     if request.get("action") == "ping":
                         response = {"ok": True, "status": "ready"}
+                    elif request.get("action") == "shutdown":
+                        response = {"ok": True, "status": "stopping"}
+                        stopping = True
                     elif request.get("action") == "transcribe":
                         response = transcribe(model, request)
                     else:
                         raise ValueError("unsupported action")
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001 - process request boundary.
                     response = {"ok": False, "error": str(error)}
                 try:
                     send_json(connection, response)

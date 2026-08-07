@@ -14,6 +14,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,8 +36,22 @@ START_WINDOW_SECONDS = 0.4
 DEFAULT_AGENT_COMMANDS = {"aider", "claude", "codex", "gemini", "opencode"}
 DEFAULT_TTS_VOICE = "en_US-norman-medium"
 PIPER_VERSION = "1.5.0"
+PERSONAPLEX_SOURCE_COMMIT = "3428dfd95309a7f3c84fd93259ded0f810d1ff91"
+PERSONAPLEX_REPO = "nvidia/personaplex-7b-v1"
+PERSONAPLEX_REVISION = "fdaf4090a61cb315c138a1faee287ffd6c716309"
+PERSONAPLEX_VOICE = "NATM1.pt"
+PERSONAPLEX_PORT = 8998
+CONVERSATION_ASR_MODEL = "small.en"
+CONVERSATION_ASR_COMPUTE_TYPE = "int8"
 MAX_SPEECH_CHARACTERS = 600
 SAFE_VOICE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+SAFE_PERSONAPLEX_VOICE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+\.pt$")
+CONVERSATION_STOP_PATTERN = re.compile(
+    r"^\s*(?:(?:goodbye|goodnight)\s+jarvis|"
+    r"(?:jarvis\s+)?(?:stop\s+listening|go\s+to\s+sleep|end\s+(?:the\s+)?conversation))"
+    r"\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
 UNSAFE_SPEECH_PATTERNS = (
     re.compile(r"https?://|www\.", re.IGNORECASE),
     re.compile(r"(?:^|\s)/(?:home|root|mnt|etc|var|run|tmp)/\S+"),
@@ -175,6 +190,12 @@ class VoiceConfig:
     wake_threshold: float = 0.5
     wake_vad_threshold: float = 0.35
     tts_voice: str = DEFAULT_TTS_VOICE
+    conversation_enabled: bool = False
+    personaplex_repo: str = PERSONAPLEX_REPO
+    personaplex_revision: str = PERSONAPLEX_REVISION
+    personaplex_voice: str = PERSONAPLEX_VOICE
+    personaplex_port: int = PERSONAPLEX_PORT
+    personaplex_cpu_offload: bool = True
 
 
 @dataclass(frozen=True)
@@ -253,6 +274,20 @@ def speech_player_path() -> Path:
     )
 
 
+def personaplex_client_path() -> Path:
+    override = os.environ.get("GRID4X3_PERSONAPLEX_CLIENT")
+    return Path(override) if override else Path(__file__).with_name(
+        "grid4x3-personaplex"
+    )
+
+
+def personaplex_server_path() -> Path:
+    override = os.environ.get("GRID4X3_PERSONAPLEX_SERVER")
+    return Path(override) if override else Path(__file__).with_name(
+        "grid4x3-personaplex-server"
+    )
+
+
 def venv_python() -> Path:
     return data_root() / "venv/bin/python"
 
@@ -265,12 +300,36 @@ def piper_model_dir() -> Path:
     return data_root() / "piper"
 
 
+def personaplex_root() -> Path:
+    return data_root() / "personaplex"
+
+
+def personaplex_python() -> Path:
+    return personaplex_root() / "venv/bin/python"
+
+
+def personaplex_artifact_root() -> Path:
+    return personaplex_root() / "artifacts"
+
+
+def personaplex_manifest_path() -> Path:
+    return personaplex_root() / "manifest.json"
+
+
+def conversation_model_dir() -> Path:
+    return data_root() / "conversation-models"
+
+
 def socket_path() -> Path:
     return runtime_root() / "voice.sock"
 
 
 def speech_socket_path() -> Path:
     return runtime_root() / "speech.sock"
+
+
+def conversation_asr_socket_path() -> Path:
+    return runtime_root() / "conversation-asr.sock"
 
 
 def speech_pid_path() -> Path:
@@ -289,6 +348,18 @@ def wake_state_path() -> Path:
     return runtime_root() / "wake-state.json"
 
 
+def conversation_pid_path() -> Path:
+    return runtime_root() / "personaplex.pid"
+
+
+def conversation_state_path() -> Path:
+    return runtime_root() / "personaplex-state.json"
+
+
+def conversation_log_path() -> Path:
+    return personaplex_root() / "server.log"
+
+
 def load_config() -> VoiceConfig:
     path = config_path()
     if not path.is_file():
@@ -298,6 +369,12 @@ def load_config() -> VoiceConfig:
         wake_enabled = raw.get("wake_enabled", False)
         if not isinstance(wake_enabled, bool):
             raise TypeError("wake_enabled must be true or false")
+        conversation_enabled = raw.get("conversation_enabled", False)
+        if not isinstance(conversation_enabled, bool):
+            raise TypeError("conversation_enabled must be true or false")
+        personaplex_cpu_offload = raw.get("personaplex_cpu_offload", True)
+        if not isinstance(personaplex_cpu_offload, bool):
+            raise TypeError("personaplex_cpu_offload must be true or false")
         config = VoiceConfig(
             model=str(raw["model"]),
             device=str(raw["device"]),
@@ -314,6 +391,14 @@ def load_config() -> VoiceConfig:
             wake_threshold=float(raw.get("wake_threshold", 0.5)),
             wake_vad_threshold=float(raw.get("wake_vad_threshold", 0.35)),
             tts_voice=str(raw.get("tts_voice", DEFAULT_TTS_VOICE)),
+            conversation_enabled=conversation_enabled,
+            personaplex_repo=str(raw.get("personaplex_repo", PERSONAPLEX_REPO)),
+            personaplex_revision=str(
+                raw.get("personaplex_revision", PERSONAPLEX_REVISION)
+            ),
+            personaplex_voice=str(raw.get("personaplex_voice", PERSONAPLEX_VOICE)),
+            personaplex_port=int(raw.get("personaplex_port", PERSONAPLEX_PORT)),
+            personaplex_cpu_offload=personaplex_cpu_offload,
         )
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise VoiceError(f"invalid voice configuration: {error}") from error
@@ -327,6 +412,14 @@ def load_config() -> VoiceConfig:
         raise VoiceError("wake-word VAD threshold must be between 0 and 1")
     if not SAFE_VOICE_NAME_PATTERN.fullmatch(config.tts_voice):
         raise VoiceError("voice configuration has an invalid Piper voice name")
+    if config.personaplex_repo != PERSONAPLEX_REPO:
+        raise VoiceError("voice configuration has an unsupported PersonaPlex repository")
+    if not re.fullmatch(r"[a-f0-9]{40}", config.personaplex_revision):
+        raise VoiceError("voice configuration has an invalid PersonaPlex revision")
+    if not SAFE_PERSONAPLEX_VOICE_PATTERN.fullmatch(config.personaplex_voice):
+        raise VoiceError("voice configuration has an invalid PersonaPlex voice")
+    if not 1 <= config.personaplex_port <= 65535:
+        raise VoiceError("voice configuration has an invalid PersonaPlex port")
     return config
 
 
@@ -348,6 +441,12 @@ def write_config(config: VoiceConfig) -> None:
                 "wake_threshold": config.wake_threshold,
                 "wake_vad_threshold": config.wake_vad_threshold,
                 "tts_voice": config.tts_voice,
+                "conversation_enabled": config.conversation_enabled,
+                "personaplex_repo": config.personaplex_repo,
+                "personaplex_revision": config.personaplex_revision,
+                "personaplex_voice": config.personaplex_voice,
+                "personaplex_port": config.personaplex_port,
+                "personaplex_cpu_offload": config.personaplex_cpu_offload,
             },
             indent=2,
         )
@@ -1251,6 +1350,19 @@ def wake_daemon(socket_name: str, window: str) -> None:
         inference_framework="onnx",
         vad_threshold=config.wake_vad_threshold,
     )
+    conversation_ready = False
+    if config.conversation_enabled:
+        write_wake_state("loading-conversation", socket_name, window)
+        display_voice_message(socket_name, window, "Jarvis conversation loading…")
+        try:
+            start_conversation_server(config)
+            conversation_ready = True
+        except VoiceError:
+            display_voice_message(
+                socket_name,
+                window,
+                "Jarvis conversation unavailable — one-shot voice remains active",
+            )
     process = open_microphone()
     write_wake_state("ready", socket_name, window)
     baseline_levels: deque[int] = deque(maxlen=40)
@@ -1286,6 +1398,21 @@ def wake_daemon(socket_name: str, window: str) -> None:
             samples = numpy.frombuffer(frame, dtype=numpy.int16)
             predictions = model.predict(samples)
             if predictions and max(float(score) for score in predictions.values()) >= config.wake_threshold:
+                if conversation_ready:
+                    display_voice_message(
+                        socket_name, window, "Jarvis heard — conversation starting"
+                    )
+                    stop_process(process)
+                    try:
+                        run_conversation_session(config, socket_name, window)
+                    except VoiceError as error:
+                        conversation_ready = False
+                        display_voice_message(socket_name, window, f"Jarvis: {error}")
+                    finally:
+                        process = open_microphone()
+                        model.reset()
+                        baseline_levels.clear()
+                    continue
                 display_voice_message(socket_name, window, "Jarvis heard — listening")
                 private_dir: Path | None = None
                 try:
@@ -1315,6 +1442,11 @@ def wake_daemon(socket_name: str, window: str) -> None:
                     baseline_levels.clear()
     finally:
         stop_process(process)
+        if config.conversation_enabled:
+            try:
+                stop_conversation_server()
+            except VoiceError:
+                pass
         for path in (wake_pid_path(), wake_state_path()):
             try:
                 if path.exists() and path.lstat().st_uid == os.getuid():
@@ -1365,7 +1497,14 @@ def start_wake_listener(socket_name: str, window: str, if_enabled: bool = False)
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        deadline = time.monotonic() + 120
+        try:
+            startup_timeout = float(
+                os.environ.get("GRID4X3_WAKE_START_TIMEOUT", "660")
+            )
+        except ValueError as error:
+            process.terminate()
+            raise VoiceError("invalid Jarvis startup timeout") from error
+        deadline = time.monotonic() + startup_timeout
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise VoiceError("Jarvis listener could not start; run voice doctor")
@@ -1377,7 +1516,9 @@ def start_wake_listener(socket_name: str, window: str, if_enabled: bool = False)
                 return True
             time.sleep(0.1)
         process.terminate()
-        raise VoiceError("Jarvis listener did not become ready within 120 seconds")
+        raise VoiceError(
+            f"Jarvis listener did not become ready within {startup_timeout:g} seconds"
+        )
 
 
 def toggle_wake_listener(socket_name: str, window: str) -> None:
@@ -1409,11 +1550,360 @@ def server_environment() -> dict[str, str]:
     return environment
 
 
-def request_server(payload: dict[str, Any], timeout: float = 180.0) -> dict[str, Any]:
+def personaplex_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    environment.pop("HF_TOKEN", None)
+    environment.pop("HUGGING_FACE_HUB_TOKEN", None)
+    environment["HF_HUB_OFFLINE"] = "1"
+    environment["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    environment["PYTHONUNBUFFERED"] = "1"
+    return environment
+
+
+def load_personaplex_manifest(config: VoiceConfig) -> dict[str, str]:
+    path = personaplex_manifest_path()
+    try:
+        details = path.lstat()
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, json.JSONDecodeError) as error:
+        raise VoiceError(
+            "PersonaPlex assets are missing; run 'grid4x3-voice setup-conversation'"
+        ) from error
+    if (
+        path.is_symlink()
+        or not stat.S_ISREG(details.st_mode)
+        or details.st_uid != os.getuid()
+        or details.st_mode & 0o077
+        or not isinstance(raw, dict)
+    ):
+        raise VoiceError("PersonaPlex manifest is not a private owned file")
+    expected = {
+        "repo": config.personaplex_repo,
+        "revision": config.personaplex_revision,
+        "voice": config.personaplex_voice,
+    }
+    if any(raw.get(key) != value for key, value in expected.items()):
+        raise VoiceError("PersonaPlex manifest does not match the voice configuration")
+    manifest: dict[str, str] = {}
+    for key in ("config", "model", "mimi", "tokenizer", "voice_dir"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not value:
+            raise VoiceError("PersonaPlex manifest is incomplete")
+        manifest[key] = value
+    for key in ("config", "model", "mimi", "tokenizer"):
+        artifact = Path(manifest[key])
+        try:
+            resolved_artifact = artifact.resolve(strict=True)
+            artifact_details = resolved_artifact.stat()
+        except OSError as error:
+            raise VoiceError(f"PersonaPlex {key} artifact is missing") from error
+        if not stat.S_ISREG(artifact_details.st_mode) or artifact_details.st_uid != os.getuid():
+            raise VoiceError(f"PersonaPlex {key} artifact is not a regular owned file")
+        if key in {"model", "mimi"} and artifact.suffix != ".safetensors":
+            raise VoiceError(f"PersonaPlex {key} artifact lost its SafeTensors filename")
+        manifest[key] = str(artifact)
+    voice_dir = Path(manifest["voice_dir"]).resolve()
+    try:
+        voice_details = voice_dir.stat()
+        prompt_details = (voice_dir / config.personaplex_voice).stat()
+    except OSError as error:
+        raise VoiceError("PersonaPlex voice prompt is missing") from error
+    if (
+        not stat.S_ISDIR(voice_details.st_mode)
+        or voice_details.st_uid != os.getuid()
+        or not stat.S_ISREG(prompt_details.st_mode)
+        or prompt_details.st_uid != os.getuid()
+    ):
+        raise VoiceError("PersonaPlex voice prompt is not privately owned")
+    manifest["voice_dir"] = str(voice_dir)
+    return manifest
+
+
+def read_conversation_pid() -> int | None:
+    try:
+        value = int(conversation_pid_path().read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    return value if value > 0 else None
+
+
+def conversation_process_matches(pid: int) -> bool:
+    try:
+        arguments = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    expected = str(personaplex_server_path().resolve()).encode()
+    return expected in arguments and b"--host" in arguments
+
+
+def conversation_server_running() -> bool:
+    pid = read_conversation_pid()
+    return pid is not None and conversation_process_matches(pid)
+
+
+def loopback_port_ready(port: int) -> bool:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.5)
+    try:
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        probe.close()
+
+
+def clear_stale_conversation_files() -> None:
+    if conversation_server_running():
+        return
+    for path in (conversation_pid_path(), conversation_state_path()):
+        try:
+            if path.exists() and path.lstat().st_uid == os.getuid():
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def write_conversation_state(status: str, pid: int, config: VoiceConfig) -> None:
+    path = conversation_state_path()
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "status": status,
+                "host": "127.0.0.1",
+                "port": config.personaplex_port,
+                "revision": config.personaplex_revision,
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def conversation_server_command(
+    config: VoiceConfig, manifest: dict[str, str]
+) -> list[str]:
+    server = personaplex_server_path()
+    if not server.is_file():
+        raise VoiceError("PersonaPlex loopback server wrapper is missing; reinstall grid4x3")
+    python = personaplex_python()
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise VoiceError(
+            "PersonaPlex runtime is missing; run 'grid4x3-voice setup-conversation'"
+        )
+    command = [str(python), str(server.resolve())]
+    command.extend(
+        [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(config.personaplex_port),
+            "--static",
+            "none",
+            "--hf-repo",
+            config.personaplex_repo,
+            "--tokenizer",
+            manifest["tokenizer"],
+            "--moshi-weight",
+            manifest["model"],
+            "--mimi-weight",
+            manifest["mimi"],
+            "--voice-prompt-dir",
+            manifest["voice_dir"],
+            "--device",
+            "cuda",
+        ]
+    )
+    if config.personaplex_cpu_offload:
+        command.append("--cpu-offload")
+    return command
+
+
+def start_conversation_server(config: VoiceConfig) -> None:
+    if not config.conversation_enabled:
+        raise VoiceError("PersonaPlex conversation mode is not enabled")
+    # PersonaPlex uses the 4090 for full-duplex generation. Conversational
+    # command verification has its own CPU Whisper service, so release the
+    # one-shot large-v3 GPU service before planning PersonaPlex placement.
+    stop_server()
+    manifest = load_personaplex_manifest(config)
+    lock_path = runtime_root() / "personaplex-start.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        lock_path.chmod(0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if conversation_server_running() and loopback_port_ready(config.personaplex_port):
+            return
+        if loopback_port_ready(config.personaplex_port):
+            raise VoiceError(
+                f"loopback port {config.personaplex_port} is already used by another process"
+            )
+        clear_stale_conversation_files()
+        root = personaplex_root()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root.chmod(0o700)
+        log_path = conversation_log_path()
+        with log_path.open("w", encoding="utf-8") as log:
+            log_path.chmod(0o600)
+            process = subprocess.Popen(
+                conversation_server_command(config, manifest),
+                env=personaplex_environment(),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=root,
+                start_new_session=True,
+            )
+        conversation_pid_path().write_text(f"{process.pid}\n", encoding="utf-8")
+        conversation_pid_path().chmod(0o600)
+        write_conversation_state("loading", process.pid, config)
+        try:
+            timeout = float(os.environ.get("GRID4X3_PERSONAPLEX_START_TIMEOUT", "600"))
+        except ValueError as error:
+            process.terminate()
+            raise VoiceError("invalid PersonaPlex startup timeout") from error
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if loopback_port_ready(config.personaplex_port):
+                write_conversation_state("ready", process.pid, config)
+                return
+            if process.poll() is not None:
+                clear_stale_conversation_files()
+                raise VoiceError(
+                    "PersonaPlex server could not load; inspect its private server.log"
+                )
+            time.sleep(0.25)
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        clear_stale_conversation_files()
+        raise VoiceError("PersonaPlex server did not become ready before its timeout")
+
+
+def stop_conversation_server() -> bool:
+    asr_stopped = stop_conversation_asr_server()
+    pid = read_conversation_pid()
+    if pid is None or not conversation_process_matches(pid):
+        clear_stale_conversation_files()
+        return asr_stopped
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and conversation_process_matches(pid):
+        time.sleep(0.05)
+    if conversation_process_matches(pid):
+        raise VoiceError("PersonaPlex server did not stop")
+    clear_stale_conversation_files()
+    return True
+
+
+def run_conversation_session(
+    config: VoiceConfig, socket_name: str, window: str
+) -> None:
+    start_conversation_server(config)
+    client = personaplex_client_path()
+    python = personaplex_python()
+    if not client.is_file() or not python.is_file():
+        raise VoiceError("PersonaPlex conversation client is missing; reinstall grid4x3")
+    display_voice_message(socket_name, window, "Jarvis conversation active")
+    result = subprocess.run(
+        [
+            str(python),
+            str(client),
+            "session",
+            "--port",
+            str(config.personaplex_port),
+            "--voice",
+            config.personaplex_voice,
+            "--socket",
+            socket_name,
+            "--window",
+            window,
+            "--runtime-dir",
+            str(runtime_root()),
+            "--router-python",
+            sys.executable,
+            "--router-script",
+            str(Path(__file__).resolve()),
+        ],
+        check=False,
+        env=personaplex_environment(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        raise VoiceError("PersonaPlex conversation ended unexpectedly")
+    display_voice_message(socket_name, window, "Jarvis conversation ended")
+
+
+def validate_conversation_audio_path(raw_path: str) -> Path:
+    path = Path(raw_path)
+    if not path.is_absolute():
+        raise VoiceError("conversation audio path must be absolute")
+    try:
+        details = path.lstat()
+        resolved = path.resolve(strict=True)
+        root = runtime_root().resolve(strict=True)
+    except OSError as error:
+        raise VoiceError("conversation audio file is missing") from error
+    if (
+        path.is_symlink()
+        or not stat.S_ISREG(details.st_mode)
+        or details.st_uid != os.getuid()
+        or details.st_mode & 0o077
+        or not resolved.is_relative_to(root)
+        or details.st_size <= 44
+        or details.st_size > 64 * 1024 * 1024
+    ):
+        raise VoiceError("conversation audio file is not a private owned utterance")
+    return resolved
+
+
+def route_conversation_audio(socket_name: str, window: str, raw_path: str) -> None:
+    audio_path = validate_conversation_audio_path(raw_path)
+    current_panes = ensure_slots(socket_name, window)
+    title_hints = sorted(
+        {alias for pane in current_panes for alias in pane_title_aliases(pane)}
+    )
+    try:
+        transcript = transcribe_audio(
+            audio_path,
+            title_hints,
+            announce=False,
+            conversation=True,
+        )
+    except VoiceError as error:
+        display_voice_message(socket_name, window, f"Jarvis: {error}")
+        print("CONTINUE")
+        return
+    if CONVERSATION_STOP_PATTERN.fullmatch(transcript):
+        print("STOP")
+        return
+    try:
+        dispatch_transcript(
+            socket_name,
+            window,
+            transcript,
+            request_voice_reply=True,
+        )
+    except VoiceError as error:
+        display_voice_message(socket_name, window, f"Jarvis: {error}")
+    print("CONTINUE")
+
+
+def request_server(
+    payload: dict[str, Any],
+    timeout: float = 180.0,
+    *,
+    server_socket: Path | None = None,
+) -> dict[str, Any]:
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(timeout)
     try:
-        client.connect(str(socket_path()))
+        client.connect(str(server_socket or socket_path()))
         client.sendall(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
                 "utf-8"
@@ -1442,6 +1932,42 @@ def server_is_ready() -> bool:
         return request_server({"action": "ping"}, timeout=1).get("ok") is True
     except (OSError, ValueError, json.JSONDecodeError, VoiceError):
         return False
+
+
+def conversation_asr_is_ready() -> bool:
+    try:
+        return request_server(
+            {"action": "ping"},
+            timeout=1,
+            server_socket=conversation_asr_socket_path(),
+        ).get("ok") is True
+    except (OSError, ValueError, json.JSONDecodeError, VoiceError):
+        return False
+
+
+def stop_inference_server(path: Path) -> bool:
+    try:
+        response = request_server(
+            {"action": "shutdown"}, timeout=5, server_socket=path
+        )
+    except (OSError, ValueError, json.JSONDecodeError, VoiceError):
+        return False
+    if response.get("ok") is not True:
+        return False
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not path.exists() and not path.is_symlink():
+            return True
+        time.sleep(0.05)
+    raise VoiceError("local Whisper server did not stop")
+
+
+def stop_server() -> bool:
+    return stop_inference_server(socket_path())
+
+
+def stop_conversation_asr_server() -> bool:
+    return stop_inference_server(conversation_asr_socket_path())
 
 
 def socket_accepts_connections(path: Path) -> bool:
@@ -1531,6 +2057,82 @@ def start_server(config: VoiceConfig) -> None:
             except subprocess.TimeoutExpired:
                 process.kill()
             raise VoiceError("voice model did not become ready within 90 seconds")
+
+
+def start_conversation_asr_server() -> None:
+    python = venv_python()
+    server = server_path()
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise VoiceError("voice runtime is missing; run 'grid4x3-voice setup'")
+    if not server.is_file():
+        raise VoiceError(f"voice server is missing: {server}")
+
+    lock_path = runtime_root() / "conversation-asr-start.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        lock_path.chmod(0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if conversation_asr_is_ready():
+            return
+        path = conversation_asr_socket_path()
+        if path.exists() or path.is_symlink():
+            if path.lstat().st_uid != os.getuid():
+                raise VoiceError(
+                    "refusing to replace a conversation ASR socket owned by another user"
+                )
+            if not path.is_socket():
+                raise VoiceError(
+                    "conversation ASR socket path exists and is not a Unix socket"
+                )
+            if socket_accepts_connections(path):
+                raise VoiceError("the existing conversation ASR server is not responding")
+            path.unlink()
+
+        with tempfile.TemporaryFile(
+            mode="w+t", encoding="utf-8", dir=runtime_root()
+        ) as errors:
+            process = subprocess.Popen(
+                [
+                    str(python),
+                    str(server),
+                    "--serve",
+                    "--socket",
+                    str(path),
+                    "--model",
+                    CONVERSATION_ASR_MODEL,
+                    "--model-dir",
+                    str(conversation_model_dir()),
+                    "--device",
+                    "cpu",
+                    "--compute-type",
+                    CONVERSATION_ASR_COMPUTE_TYPE,
+                    "--idle-timeout",
+                    os.environ.get("GRID4X3_VOICE_IDLE_TIMEOUT", "900"),
+                ],
+                env=server_environment(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                if conversation_asr_is_ready():
+                    return
+                if process.poll() is not None:
+                    errors.seek(0)
+                    detail = errors.read().strip()
+                    raise VoiceError(
+                        detail.splitlines()[-1]
+                        if detail
+                        else f"conversation ASR server exited {process.returncode}"
+                    )
+                time.sleep(0.2)
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            raise VoiceError("conversation ASR did not become ready within 90 seconds")
 
 
 def request_speech(payload: dict[str, Any], timeout: float = 180.0) -> dict[str, Any]:
@@ -1726,13 +2328,26 @@ def say_from_stdin() -> None:
     print("Voice reply played")
 
 
-def transcribe_audio(audio_path: Path, title_hints: list[str] | None = None) -> str:
+def transcribe_audio(
+    audio_path: Path,
+    title_hints: list[str] | None = None,
+    *,
+    announce: bool = True,
+    conversation: bool = False,
+) -> str:
     override = os.environ.get("GRID4X3_VOICE_TEST_TRANSCRIPT")
     if override is not None:
         return override
     config = load_config()
-    print(f"Transcribing locally with {config.model}…", flush=True)
-    start_server(config)
+    active_model = CONVERSATION_ASR_MODEL if conversation else config.model
+    if announce:
+        print(f"Transcribing locally with {active_model}…", flush=True)
+    if conversation:
+        start_conversation_asr_server()
+        active_socket = conversation_asr_socket_path()
+    else:
+        start_server(config)
+        active_socket = socket_path()
     initial_prompt = config.initial_prompt
     if title_hints:
         compact_hints = ", ".join(title_hints)[:500]
@@ -1744,7 +2359,8 @@ def transcribe_audio(audio_path: Path, title_hints: list[str] | None = None) -> 
                 "audio_path": str(audio_path),
                 "language": config.language,
                 "initial_prompt": initial_prompt,
-            }
+            },
+            server_socket=active_socket,
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         raise VoiceError(f"voice server request failed: {error}") from error
@@ -1820,6 +2436,125 @@ def setup_tts(arguments: argparse.Namespace) -> None:
     )
 
 
+def setup_conversation(arguments: argparse.Namespace) -> None:
+    if not arguments.accept_nvidia_model_license:
+        raise VoiceError(
+            "review NVIDIA's Open Model License and rerun with "
+            "--accept-nvidia-model-license"
+        )
+    if not SAFE_PERSONAPLEX_VOICE_PATTERN.fullmatch(arguments.voice):
+        raise VoiceError("PersonaPlex voice must be a simple .pt filename")
+    if not 1 <= arguments.port <= 65535:
+        raise VoiceError("PersonaPlex port must be between 1 and 65535")
+    config = load_config()
+    if choose_device("auto") != "cuda":
+        raise VoiceError("PersonaPlex conversation mode requires an NVIDIA CUDA GPU")
+    base_python = venv_python()
+    base_server = server_path()
+    if not base_python.is_file() or not os.access(base_python, os.X_OK):
+        raise VoiceError("base voice runtime is missing; run 'grid4x3-voice setup' first")
+    if not base_server.is_file():
+        raise VoiceError("voice server is missing; reinstall grid4x3")
+    client = personaplex_client_path()
+    if not client.is_file():
+        raise VoiceError("PersonaPlex client is missing; reinstall grid4x3")
+
+    root = personaplex_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.chmod(0o700)
+    python = personaplex_python()
+    uv = shutil.which("uv")
+    if not python.is_file():
+        if uv:
+            command = [uv, "venv", "--python", sys.executable, str(root / "venv")]
+        else:
+            command = [sys.executable, "-m", "venv", str(root / "venv")]
+        print("Creating an isolated PersonaPlex runtime…", flush=True)
+        subprocess.run(command, check=True)
+
+    source_package = (
+        "git+https://github.com/NVIDIA/personaplex.git@"
+        f"{PERSONAPLEX_SOURCE_COMMIT}#subdirectory=moshi"
+    )
+    packages = [source_package]
+    if arguments.cpu_offload:
+        packages.append("accelerate>=1,<2")
+    if uv:
+        install_command = [uv, "pip", "install", "--python", str(python), *packages]
+    else:
+        install_command = [str(python), "-m", "pip", "install", *packages]
+    print(
+        f"Installing NVIDIA PersonaPlex source {PERSONAPLEX_SOURCE_COMMIT[:12]}…",
+        flush=True,
+    )
+    subprocess.run(install_command, check=True)
+    print(
+        f"Downloading the pinned PersonaPlex model {PERSONAPLEX_REVISION[:12]}…",
+        flush=True,
+    )
+    download_environment = os.environ.copy()
+    download_environment.pop("HF_TOKEN", None)
+    download_environment.pop("HUGGING_FACE_HUB_TOKEN", None)
+    download_environment["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    subprocess.run(
+        [
+            str(python),
+            str(client),
+            "download",
+            "--repo",
+            PERSONAPLEX_REPO,
+            "--revision",
+            PERSONAPLEX_REVISION,
+            "--voice",
+            arguments.voice,
+            "--artifact-root",
+            str(personaplex_artifact_root()),
+            "--manifest",
+            str(personaplex_manifest_path()),
+        ],
+        check=True,
+        env=download_environment,
+    )
+    print(
+        f"Downloading the CPU command verifier {CONVERSATION_ASR_MODEL}…",
+        flush=True,
+    )
+    subprocess.run(
+        [
+            str(base_python),
+            str(base_server),
+            "--download-model",
+            "--model",
+            CONVERSATION_ASR_MODEL,
+            "--model-dir",
+            str(conversation_model_dir()),
+            "--device",
+            "cpu",
+            "--compute-type",
+            CONVERSATION_ASR_COMPUTE_TYPE,
+        ],
+        check=True,
+        env=download_environment,
+    )
+    stop_conversation_server()
+    write_config(
+        replace(
+            config,
+            conversation_enabled=True,
+            personaplex_repo=PERSONAPLEX_REPO,
+            personaplex_revision=PERSONAPLEX_REVISION,
+            personaplex_voice=arguments.voice,
+            personaplex_port=arguments.port,
+            personaplex_cpu_offload=arguments.cpu_offload,
+        )
+    )
+    print(
+        "PersonaPlex conversation setup is complete. Run "
+        "'grid4x3-voice conversation-start' to load it now.",
+        flush=True,
+    )
+
+
 def setup_voice(arguments: argparse.Namespace) -> None:
     if not 0 < arguments.wake_threshold <= 1:
         raise VoiceError("wake-word threshold must be between 0 and 1")
@@ -1882,6 +2617,10 @@ def setup_voice(arguments: argparse.Namespace) -> None:
         ]
     subprocess.run(wake_install_command, check=True)
 
+    try:
+        existing_config = load_config()
+    except VoiceError:
+        existing_config = VoiceConfig("", "cpu", "int8", "en", "")
     config = VoiceConfig(
         model=model,
         device=device,
@@ -1893,6 +2632,12 @@ def setup_voice(arguments: argparse.Namespace) -> None:
         wake_threshold=arguments.wake_threshold,
         wake_vad_threshold=arguments.wake_vad_threshold,
         tts_voice=arguments.tts_voice,
+        conversation_enabled=existing_config.conversation_enabled,
+        personaplex_repo=existing_config.personaplex_repo,
+        personaplex_revision=existing_config.personaplex_revision,
+        personaplex_voice=existing_config.personaplex_voice,
+        personaplex_port=existing_config.personaplex_port,
+        personaplex_cpu_offload=existing_config.personaplex_cpu_offload,
     )
     print(
         f"Downloading and validating the local {model} model; this can take several minutes…",
@@ -1920,8 +2665,10 @@ def setup_voice(arguments: argparse.Namespace) -> None:
         [
             str(python),
             "-c",
-            "from openwakeword.utils import download_models; "
-            "download_models(model_names=['hey_jarvis'])",
+            (
+                "from openwakeword.utils import download_models; "
+                "download_models(model_names=['hey_jarvis'])"
+            ),
         ],
         check=True,
         env=server_environment(),
@@ -1985,9 +2732,12 @@ def doctor() -> int:
             [
                 str(python),
                 "-c",
-                "import openwakeword; from pathlib import Path; "
-                "assert any('hey_jarvis' in p and p.endswith('.onnx') and Path(p).is_file() "
-                "for p in openwakeword.get_pretrained_model_paths('onnx'))",
+                (
+                    "import openwakeword; from pathlib import Path; "
+                    "assert any('hey_jarvis' in p and p.endswith('.onnx') "
+                    "and Path(p).is_file() for p in "
+                    "openwakeword.get_pretrained_model_paths('onnx'))"
+                ),
             ],
             check=False,
             env=server_environment(),
@@ -2016,6 +2766,7 @@ def doctor() -> int:
     )
     failures += int(not piper_runtime_ready)
 
+    config: VoiceConfig | None = None
     try:
         config = load_config()
     except VoiceError as error:
@@ -2038,6 +2789,56 @@ def doctor() -> int:
             f"{'ready' if piper_files_ready else 'missing'}"
         )
         failures += int(not piper_files_ready)
+        if config.conversation_enabled:
+            conversation_runtime_ready = False
+            pp_python = personaplex_python()
+            if pp_python.is_file() and os.access(pp_python, os.X_OK):
+                import_check = subprocess.run(
+                    [
+                        str(pp_python),
+                        "-c",
+                        "import aiohttp, moshi, numpy, sphn, torch",
+                    ],
+                    check=False,
+                    env=personaplex_environment(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                conversation_runtime_ready = import_check.returncode == 0
+            print(
+                "PersonaPlex runtime: "
+                f"{'ready' if conversation_runtime_ready else 'missing'}"
+            )
+            failures += int(not conversation_runtime_ready)
+            try:
+                load_personaplex_manifest(config)
+                conversation_assets_ready = True
+            except VoiceError:
+                conversation_assets_ready = False
+            print(
+                f"PersonaPlex model ({config.personaplex_revision[:12]}): "
+                f"{'ready' if conversation_assets_ready else 'missing'}"
+            )
+            failures += int(not conversation_assets_ready)
+            conversation_asr_files_ready = (
+                conversation_model_dir().is_dir()
+                and any(conversation_model_dir().iterdir())
+            )
+            print(
+                f"Conversation command ASR ({CONVERSATION_ASR_MODEL} CPU): "
+                f"{'ready' if conversation_asr_files_ready else 'missing'}"
+            )
+            failures += int(not conversation_asr_files_ready)
+            stream_player_ready = bool(
+                os.environ.get("GRID4X3_PERSONAPLEX_PLAYER") or shutil.which("ffplay")
+            )
+            print(
+                "PersonaPlex streaming output: "
+                f"{'ready' if stream_player_ready else 'missing'}"
+            )
+            failures += int(not stream_player_ready)
+        else:
+            print("PersonaPlex conversation: not configured (optional)")
 
     print(f"Warm server: {'ready' if server_is_ready() else 'stopped (starts on demand)'}")
     print(f"Jarvis listener: {'running' if wake_running() else 'stopped'}")
@@ -2045,6 +2846,15 @@ def doctor() -> int:
         f"Piper broker: "
         f"{'ready' if speech_server_is_ready() else 'stopped (starts on demand)'}"
     )
+    if config is not None and config.conversation_enabled:
+        print(
+            "PersonaPlex server: "
+            f"{'ready on loopback' if conversation_server_running() and loopback_port_ready(config.personaplex_port) else 'stopped (starts with Jarvis)'}"
+        )
+        print(
+            "Conversation command ASR: "
+            f"{'ready on CPU' if conversation_asr_is_ready() else 'stopped (starts on demand)'}"
+        )
     return 1 if failures else 0
 
 
@@ -2115,6 +2925,22 @@ def parse_arguments() -> argparse.Namespace:
     )
     setup_tts_parser.add_argument("--tts-voice", default=DEFAULT_TTS_VOICE)
 
+    setup_conversation_parser = subparsers.add_parser(
+        "setup-conversation",
+        help="install the optional NVIDIA PersonaPlex conversational layer",
+    )
+    setup_conversation_parser.add_argument(
+        "--accept-nvidia-model-license", action="store_true"
+    )
+    setup_conversation_parser.add_argument("--voice", default=PERSONAPLEX_VOICE)
+    setup_conversation_parser.add_argument("--port", type=int, default=PERSONAPLEX_PORT)
+    setup_conversation_parser.add_argument(
+        "--cpu-offload",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable upstream CPU-offload planning (default: enabled; hardware-dependent)",
+    )
+
     subparsers.add_parser("doctor", help="check local voice prerequisites")
     subparsers.add_parser("check-mic", help="transcribe once without routing")
 
@@ -2152,6 +2978,13 @@ def parse_arguments() -> argparse.Namespace:
     wake_daemon_parser.add_argument("socket")
     wake_daemon_parser.add_argument("window")
 
+    conversation_route_parser = subparsers.add_parser(
+        "conversation-route-audio", help=argparse.SUPPRESS
+    )
+    conversation_route_parser.add_argument("socket")
+    conversation_route_parser.add_argument("window")
+    conversation_route_parser.add_argument("audio_path")
+
     subparsers.add_parser("wake-stop", help="stop the background Jarvis listener")
     subparsers.add_parser("wake-status", help="show Jarvis listener status")
     subparsers.add_parser(
@@ -2159,6 +2992,18 @@ def parse_arguments() -> argparse.Namespace:
     )
     subparsers.add_parser("speech-stop", help="stop the current Piper reply")
     subparsers.add_parser("speech-status", help="show Piper broker status")
+    subparsers.add_parser(
+        "conversation-start", help="load the configured loopback PersonaPlex server"
+    )
+    subparsers.add_parser(
+        "conversation-stop", help="stop PersonaPlex and release its model memory"
+    )
+    subparsers.add_parser(
+        "conversation-status", help="show PersonaPlex conversational-layer status"
+    )
+    subparsers.add_parser(
+        "conversation-disable", help="disable PersonaPlex and keep one-shot Jarvis"
+    )
     return parser.parse_args()
 
 
@@ -2176,6 +3021,8 @@ def main() -> None:
             setup_voice(arguments)
         elif arguments.action == "setup-tts":
             setup_tts(arguments)
+        elif arguments.action == "setup-conversation":
+            setup_conversation(arguments)
         elif arguments.action == "doctor":
             raise SystemExit(doctor())
         elif arguments.action == "check-mic":
@@ -2192,6 +3039,7 @@ def main() -> None:
             "wake-start",
             "wake-toggle",
             "wake-daemon",
+            "conversation-route-audio",
         }:
             validate_tmux_targets(arguments.socket, arguments.window)
             if arguments.action == "ensure-slots":
@@ -2215,10 +3063,15 @@ def main() -> None:
                 print("Jarvis listener started" if started else "Jarvis listener unchanged")
             elif arguments.action == "wake-toggle":
                 toggle_wake_listener(arguments.socket, arguments.window)
+            elif arguments.action == "conversation-route-audio":
+                route_conversation_audio(
+                    arguments.socket, arguments.window, arguments.audio_path
+                )
             else:
                 wake_daemon(arguments.socket, arguments.window)
         elif arguments.action == "wake-stop":
             stopped = stop_wake_listener()
+            stop_conversation_server()
             config = load_config()
             if config.wake_enabled:
                 write_config(replace(config, wake_enabled=False))
@@ -2235,6 +3088,34 @@ def main() -> None:
                 print("Piper broker is ready")
             else:
                 print("Piper broker is stopped")
+        elif arguments.action == "conversation-start":
+            config = load_config()
+            start_conversation_server(config)
+            print("PersonaPlex server is ready on private loopback")
+        elif arguments.action == "conversation-stop":
+            stopped = stop_conversation_server()
+            print(
+                "PersonaPlex server stopped"
+                if stopped
+                else "PersonaPlex server was not running"
+            )
+        elif arguments.action == "conversation-status":
+            config = load_config()
+            if not config.conversation_enabled:
+                print("PersonaPlex conversation is disabled")
+            elif conversation_server_running() and loopback_port_ready(
+                config.personaplex_port
+            ):
+                print("PersonaPlex conversation is ready on private loopback")
+            elif conversation_server_running():
+                print("PersonaPlex conversation is loading")
+            else:
+                print("PersonaPlex conversation is stopped")
+        elif arguments.action == "conversation-disable":
+            stop_conversation_server()
+            config = load_config()
+            write_config(replace(config, conversation_enabled=False))
+            print("PersonaPlex conversation disabled; one-shot Jarvis remains available")
     except VoiceError as error:
         if getattr(arguments, "action", "") == "listen":
             print(f"grid4x3-voice: {error}", file=sys.stderr, flush=True)
