@@ -33,6 +33,7 @@ GRID4X3_ROOT="$workspace" \
 GRID4X3_START_SIZE=200x60 \
 GRID4X3_NO_ATTACH=1 \
 GRID4X3_SKIP_RESTORE=1 \
+GRID4X3_VOICE_AUTOSTART=0 \
     "$repo_dir/bin/grid4x3"
 tmux -S "$socket" kill-session -t voice-id-seed
 
@@ -47,15 +48,18 @@ window_id="$(
 [[ "$(
     "$repo_dir/bin/grid4x3-voice" parse 'Pane number 4: summarize this'
 )" == $'4\tsummarize this' ]]
+[[ "$(
+    "$repo_dir/bin/grid4x3-voice" parse \
+        'Terminal Release Review, summarize the current diff'
+)" == $'release review\tsummarize the current diff' ]]
 if "$repo_dir/bin/grid4x3-voice" parse \
     'terminal thirteen, do not route this' >/dev/null 2>&1; then
     echo "FAIL voice: out-of-range terminal was accepted" >&2
     exit 1
 fi
 
-# Physical shortcut clicks happen immediately after opening the popup. They
-# must be ignored during the key-release guard, and later isolated clicks must
-# not satisfy the sustained-speech gate.
+# Isolated noise must not satisfy the sustained-speech gate used by one-shot
+# microphone diagnostics.
 python3 - "$repo_dir/bin/grid4x3-voice" <<'PY'
 import runpy
 import sys
@@ -107,44 +111,29 @@ finally:
     shutil.rmtree(private_dir)
 PY
 
-# An interactive popup never stops merely because silence follows speech. It
-# records until the user presses Enter, even though the automatic path would
-# already have ended.
-GRID4X3_VOICE_FFMPEG="$test_dir/fake-ffmpeg" \
-GRID4X3_VOICE_RUNTIME_DIR="$test_dir/manual-runtime" \
-GRID4X3_VOICE_START_GRACE=0.6 \
-GRID4X3_VOICE_START_TIMEOUT=2 \
-GRID4X3_VOICE_MAX_SECONDS=4 \
-GRID4X3_VOICE_END_SILENCE=0.2 \
-GRID4X3_VOICE_MIN_SPEECH=0.18 \
+# Once Jarvis fires, the same open microphone stream records a command until
+# natural silence. No popup or keyboard input participates in this path.
+GRID4X3_VOICE_START_TIMEOUT=1 \
+GRID4X3_VOICE_MAX_SECONDS=2 \
+GRID4X3_VOICE_END_SILENCE=0.16 \
 GRID4X3_VOICE_RMS_THRESHOLD=1000 \
 python3 - "$repo_dir/bin/grid4x3-voice" <<'PY'
-import os
+import io
 import runpy
-import shutil
+import struct
 import sys
-import threading
-import time
-import wave
 
-voice_module = runpy.run_path(sys.argv[1])
-read_fd, write_fd = os.pipe()
-sys.stdin = os.fdopen(read_fd, "r", encoding="utf-8")
-timer = threading.Timer(2.0, os.write, args=(write_fd, b"\n"))
-timer.start()
-started_at = time.monotonic()
-private_dir, audio_path = voice_module["capture_audio"](manual_stop=True)
-elapsed = time.monotonic() - started_at
-try:
-    with wave.open(str(audio_path), "rb") as audio:
-        assert elapsed >= 1.8
-        assert audio.getnframes() / audio.getframerate() >= 1.8
-finally:
-    timer.join()
-    os.close(write_fd)
-    sys.stdin.close()
-    shutil.rmtree(private_dir)
+voice = runpy.run_path(sys.argv[1])
+frame = lambda level: struct.pack("<h", level) * 1280
+
+class Process:
+    stdout = io.BytesIO(frame(2200) * 4 + frame(0) * 3)
+    stderr = io.BytesIO()
+
+frames = voice["command_after_wake"](Process(), [25] * 20)
+assert len(frames) == 6
 PY
+
 if "$repo_dir/bin/grid4x3-voice" parse \
     'run this without a terminal' >/dev/null 2>&1; then
     echo "FAIL voice: destination-free transcript was accepted" >&2
@@ -175,6 +164,7 @@ layout_before="$(
 # must never be interpreted by the routing process itself.
 install -m 0755 /bin/cat "$test_dir/codex"
 tmux -S "$socket" respawn-pane -k -t "$pane_eleven" "$test_dir/codex"
+tmux -S "$socket" select-pane -t "$pane_eleven" -T 'builder | release review'
 sleep 0.1
 literal_prompt="terminal eleven, run \$(touch x) and \`touch y\`"
 GRID4X3_VOICE_AGENT_COMMANDS=codex \
@@ -185,6 +175,31 @@ sleep 0.1
 capture="$(tmux -S "$socket" capture-pane -p -t "$pane_eleven")"
 grep -Fq "run \$(touch x) and \`touch y\`" <<<"$capture"
 [[ ! -e "$marker_one" && ! -e "$marker_two" ]]
+
+# The exact pane title, or the suffix after a visual pipe separator, resolves
+# to the same stable pane. The recognized agent is submitted automatically.
+GRID4X3_VOICE_AGENT_COMMANDS=codex \
+    "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'terminal release review inspect the title route' >/dev/null
+sleep 0.1
+tmux -S "$socket" capture-pane -p -t "$pane_eleven" |
+    grep -Fq 'inspect the title route'
+
+tmux -S "$socket" select-pane -t "$pane_twelve" -T 'release review'
+if GRID4X3_VOICE_AGENT_COMMANDS=codex \
+    "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'terminal release review, this must not route' >/dev/null 2>&1; then
+    echo "FAIL voice: ambiguous terminal title was accepted" >&2
+    exit 1
+fi
+tmux -S "$socket" select-pane -t "$pane_twelve" -T 'shell fixture'
+tmux -S "$socket" select-pane -t "$pane_twelve" -T 'thirteen'
+if "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    'terminal thirteen, this must stay out of range' >/dev/null 2>&1; then
+    echo "FAIL voice: out-of-range number was treated as a title" >&2
+    exit 1
+fi
+tmux -S "$socket" select-pane -t "$pane_twelve" -T 'shell fixture'
 [[ "$(
     tmux -S "$socket" display-message -p -t "$window_id" '#{pane_id}'
 )" == "$active_before" ]]
@@ -292,4 +307,4 @@ assert response["text"] == "terminal eleven, protocol test"
 assert response["average_log_probability"] == -0.1
 PY
 
-printf 'PASS voice: slots parser key-noise-guard manual-stop safe-routing submit-policy local-protocol\n'
+printf 'PASS voice: slots title-parser key-noise-guard safe-routing submit-policy local-protocol\n'

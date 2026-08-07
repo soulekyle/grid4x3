@@ -32,7 +32,7 @@ duplicate.
 - Done/failed completion markers with a pane inbox
 - A discoverable shortcut menu
 - On-demand agent overview and reversible left status sidebar
-- Optional local push-to-talk routing to terminals 1 through 12
+- Optional local Jarvis routing by terminal number or title
 - Optional tmux-resurrect and tmux-continuum integration
 - Isolated install, layout, label, agent, voice, static-analysis, and privacy checks
 
@@ -151,8 +151,8 @@ with an explanatory message.
 
 ## Optional local voice routing
 
-Voice routing is push-to-talk, local, and off by default. Install its isolated
-runtime and model explicitly:
+Voice routing is local and off until its isolated runtime and models are
+installed explicitly:
 
 ```bash
 grid4x3-voice setup --device auto
@@ -165,38 +165,50 @@ inference. Override either choice with `--device`, `--model`, or
 `--compute-type`. Model downloads can be several gigabytes; setup displays the
 operation before it begins.
 
-After setup, press `Prefix` + `V`, say a strict destination followed by the
-prompt, then press `Enter` to transcribe and route it:
+Setup enables a background listener the next time grid4x3 starts. `Prefix` +
+`V` toggles it off or on without opening a popup. Say `Hey Jarvis`, pause
+briefly, then give a terminal number or exact terminal title followed by the
+prompt. Silence ends the command automatically; no keyboard input is needed:
 
 ```text
 terminal eleven, review the authentication change and run the tests
+terminal release review, summarize the current diff
 ```
 
 The twelve terminal numbers are assigned in visual reading order and stored as
 hidden pane metadata, so voice routing remains stable without adding `T1`
 through `T12` labels to the pane borders. The assignment is included in
 optional Resurrect checkpoints. A temporary agent sidebar is excluded from
-numbering.
+numbering. Title routing accepts an exact pane label, an exact tmux title, or
+the exact suffix after a `|` separator. For example, `builder | release review`
+can be addressed as `terminal release review`. Duplicate titles are rejected
+as ambiguous rather than guessed.
 
-The router accepts only `terminal` or `pane`, a number from one through twelve,
-and a nonempty prompt. It refuses ambiguous or out-of-range destinations. Text
-is delivered through a tmux buffer so punctuation and shell metacharacters are
-literal. Recognized agent programs (`codex`, `claude`, `gemini`, `aider`, and
-`opencode`) receive Enter automatically. Every other program receives the
-paste without Enter, leaving shell commands inert for review.
+The router accepts only `terminal` or `pane`, a number from one through twelve
+or an exact title, and a nonempty prompt. It refuses unknown, ambiguous, and
+out-of-range destinations. Text is delivered through a tmux buffer so
+punctuation and shell metacharacters are literal. Recognized agent programs
+(`codex`, `claude`, `gemini`, `aider`, and `opencode`) receive Enter
+automatically. Every other program receives the paste without Enter, leaving
+dictated shell commands inert for review.
 
-The interactive popup opens the microphone only after the shortcut and keeps
-recording until `Enter` is pressed, so keyboard or room noise cannot close it
-early. `Ctrl+C` cancels, and the 45-second safety limit still applies. The
-automatic sustained-speech detector remains available for non-interactive use.
-A local Unix-socket process keeps the model warm for 15 minutes, then exits.
-Audio uses a private temporary file that is deleted after transcription; audio
-and transcripts are not logged or sent over the network. Test capture without
-routing with:
+The listener uses openWakeWord's included `hey_jarvis` model. Saying only
+`Jarvis` can work, but `Hey Jarvis` is the more reliable trigger for the stock
+model. Whisper starts on the first command, stays warm for its idle timeout,
+then releases its model memory while the lightweight wake listener continues.
+Audio uses a private temporary file that is deleted after transcription;
+audio and transcripts are not logged or sent over the network. Test capture
+without routing with:
 
 ```bash
 grid4x3-voice check-mic
 ```
+
+`grid4x3-voice wake-status` reports whether the listener is running, and
+`grid4x3-voice wake-stop` disables it. openWakeWord's code is Apache-2.0, while
+its included pretrained models—including Hey Jarvis—are CC BY-NC-SA 4.0 and
+intended for noncommercial use. grid4x3 downloads the model during setup and
+does not redistribute it.
 
 ## Completion markers
 

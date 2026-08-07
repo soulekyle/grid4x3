@@ -121,6 +121,14 @@ fi
 
 trap - ERR
 
+if [[ "${GRID4X3_VOICE_AUTOSTART:-1}" == "1" ]]; then
+    target="=$session:0"
+    window_id="$(tmux_cmd display-message -p -t "$target" '#{window_id}')"
+    socket_path="$(tmux_cmd display-message -p '#{socket_path}')"
+    "$script_dir/grid4x3-voice" wake-start --if-enabled \
+        "$socket_path" "$window_id" >/dev/null 2>&1 &
+fi
+
 if [[ "$no_attach" == "1" ]]; then
     exit 0
 fi

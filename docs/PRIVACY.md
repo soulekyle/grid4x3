@@ -36,12 +36,15 @@ prompt text, and no included helper sends notifications over the network.
 
 Voice support is separately opt-in. The normal installer does not install a
 speech runtime or download model weights. `grid4x3-voice setup` performs that
-explicit networked installation into private local data directories. During a
-shortcut invocation, microphone samples are held in memory and then written to
-a mode-`0600` temporary WAV beneath a mode-`0700` runtime directory. The file
-is removed immediately after local transcription. The warm inference service
-uses only a current-user Unix socket and exits after an idle timeout. It does
-not listen on TCP, retain audio, log transcripts, or call a remote speech API.
+explicit networked installation into private local data directories and
+enables the local Jarvis listener for future grid starts. `Prefix` + `V`
+disables or re-enables it. The listener continuously evaluates short
+microphone frames locally for the wake phrase but does not save them. After a
+wake, command samples are held in memory and then written to a mode-`0600`
+temporary WAV beneath a mode-`0700` runtime directory. The file is removed
+immediately after local transcription. The warm inference service uses only a
+current-user Unix socket. Neither process listens on TCP, retains audio, logs
+transcripts, or calls a remote speech API after setup.
 
 A successfully routed transcript becomes input in the selected terminal, just
 as if the user had typed it. That destination program may have its own history,
