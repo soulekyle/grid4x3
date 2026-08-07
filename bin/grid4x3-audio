@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Choose Windows input and output endpoints from a tmux popup under WSL."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import time
+import tty
+from typing import Any
+
+
+ENDPOINT_PATTERN = re.compile(
+    r"^\{0\.0\.[01]\.[0-9a-f]{8}\}\.\{[0-9a-f-]{36}\}$",
+    re.IGNORECASE,
+)
+ROLES = ("console", "multimedia", "communications")
+
+
+class AudioError(RuntimeError):
+    """An actionable audio-menu failure."""
+
+
+def fail(message: str) -> None:
+    print(f"grid4x3-audio: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def test_state_path() -> Path | None:
+    value = os.environ.get("GRID4X3_AUDIO_TEST_STATE")
+    return Path(value) if value else None
+
+
+def load_test_state(path: Path) -> dict[str, Any]:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise AudioError(f"invalid test audio state: {error}") from error
+    validate_snapshot(state)
+    return state
+
+
+def backend_path() -> Path:
+    override = os.environ.get("GRID4X3_AUDIO_BACKEND")
+    return Path(override) if override else Path(__file__).with_suffix(".ps1")
+
+
+def windows_path(path: Path) -> str:
+    converter = shutil.which("wslpath")
+    if not converter:
+        raise AudioError("wslpath is required to reach the Windows audio backend")
+    result = subprocess.run(
+        [converter, "-w", str(path.resolve())],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        raise AudioError(result.stderr.strip() or "could not resolve the backend path")
+    return result.stdout.strip()
+
+
+def powershell_command() -> str:
+    override = os.environ.get("GRID4X3_AUDIO_POWERSHELL")
+    if override:
+        return override
+    discovered = shutil.which("powershell.exe")
+    if discovered:
+        return discovered
+    fallback = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+    if fallback.is_file():
+        return str(fallback)
+    raise AudioError("Windows PowerShell is unavailable; the audio menu requires WSL")
+
+
+def validate_snapshot(snapshot: object) -> None:
+    if not isinstance(snapshot, dict):
+        raise AudioError("audio backend returned an invalid snapshot")
+    endpoints = snapshot.get("endpoints")
+    defaults = snapshot.get("defaults")
+    if not isinstance(endpoints, list) or not isinstance(defaults, dict):
+        raise AudioError("audio backend returned incomplete device data")
+    seen: set[str] = set()
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            raise AudioError("audio backend returned an invalid endpoint")
+        endpoint_id = endpoint.get("id")
+        kind = endpoint.get("kind")
+        name = endpoint.get("name")
+        if (
+            not isinstance(endpoint_id, str)
+            or not ENDPOINT_PATTERN.fullmatch(endpoint_id)
+            or kind not in {"input", "output"}
+            or not isinstance(name, str)
+            or not name.strip()
+            or "\n" in name
+        ):
+            raise AudioError("audio backend returned unsafe endpoint data")
+        normalized = endpoint_id.casefold()
+        if normalized in seen:
+            raise AudioError("audio backend returned duplicate endpoints")
+        seen.add(normalized)
+    for kind in ("input", "output"):
+        kind_defaults = defaults.get(kind)
+        if not isinstance(kind_defaults, dict):
+            raise AudioError(f"audio backend omitted {kind} defaults")
+        for role in ROLES:
+            endpoint_id = kind_defaults.get(role)
+            if not isinstance(endpoint_id, str) or not ENDPOINT_PATTERN.fullmatch(
+                endpoint_id
+            ):
+                raise AudioError(f"audio backend returned an invalid {kind} default")
+
+
+def invoke_backend(
+    action: str,
+    kind: str | None = None,
+    endpoint_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    state_path = test_state_path()
+    if state_path is not None:
+        snapshot = load_test_state(state_path)
+        if action == "list":
+            return snapshot
+        target = next(
+            (
+                endpoint
+                for endpoint in snapshot["endpoints"]
+                if endpoint["kind"] == kind
+                and endpoint["id"].casefold() == (endpoint_id or "").casefold()
+            ),
+            None,
+        )
+        if target is None:
+            raise AudioError(f"the selected {kind} endpoint is not active")
+        if not dry_run:
+            snapshot["defaults"][kind] = {
+                role: target["id"] for role in ROLES
+            }
+            state_path.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+        return {
+            "action": "set",
+            "kind": kind,
+            "id": target["id"],
+            "name": target["name"],
+            "dry_run": dry_run,
+            "snapshot": snapshot,
+        }
+
+    backend = backend_path()
+    if not backend.is_file():
+        raise AudioError(f"Windows audio backend is missing: {backend}")
+    command = [
+        powershell_command(),
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        windows_path(backend),
+        "-Action",
+        action,
+    ]
+    if kind is not None:
+        command.extend(("-Kind", kind))
+    if endpoint_id is not None:
+        command.extend(("-Id", endpoint_id))
+    if dry_run:
+        command.append("-DryRun")
+    result = subprocess.run(
+        command,
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()
+        raise AudioError(detail[-1] if detail else f"PowerShell exited {result.returncode}")
+    try:
+        response = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise AudioError("Windows audio backend returned invalid JSON") from error
+    if not isinstance(response, dict):
+        raise AudioError("Windows audio backend returned an invalid response")
+    snapshot = response if action == "list" else response.get("snapshot")
+    validate_snapshot(snapshot)
+    return response
+
+
+def default_id(snapshot: dict[str, Any], kind: str) -> str:
+    return snapshot["defaults"][kind]["multimedia"]
+
+
+def default_name(snapshot: dict[str, Any], kind: str) -> str:
+    wanted = default_id(snapshot, kind).casefold()
+    for endpoint in snapshot["endpoints"]:
+        if endpoint["id"].casefold() == wanted:
+            return endpoint["name"]
+    return "Unavailable endpoint"
+
+
+def read_key() -> str:
+    first = os.read(sys.stdin.fileno(), 1)
+    if first in {b"\r", b"\n"}:
+        return "enter"
+    if first == b"\x03":
+        raise KeyboardInterrupt
+    if first == b"\x1b":
+        if not select.select([sys.stdin], [], [], 0.06)[0]:
+            return "escape"
+        second = os.read(sys.stdin.fileno(), 1)
+        if second != b"[" or not select.select([sys.stdin], [], [], 0.06)[0]:
+            return "escape"
+        third = os.read(sys.stdin.fileno(), 1)
+        return {b"A": "up", b"B": "down"}.get(third, "escape")
+    try:
+        return first.decode("utf-8").lower()
+    except UnicodeDecodeError:
+        return ""
+
+
+def choose(title: str, options: list[str], selected: int = 0) -> int | None:
+    while True:
+        lines = ["\033[2J\033[H", "grid4x3 audio", "", title, ""]
+        for index, option in enumerate(options):
+            marker = "❯" if index == selected else " "
+            style = "\033[1;35m" if index == selected else ""
+            reset = "\033[0m" if style else ""
+            lines.append(f"{style}{marker} {option}{reset}")
+        lines.extend(("", "↑/↓ or j/k move  •  Enter select  •  Shift+M, q, or Esc close"))
+        sys.stdout.write("\n".join(lines))
+        sys.stdout.flush()
+        key = read_key()
+        if key in {"up", "k"}:
+            selected = (selected - 1) % len(options)
+        elif key in {"down", "j"}:
+            selected = (selected + 1) % len(options)
+        elif key == "enter":
+            return selected
+        elif key in {"escape", "q", "m"}:
+            return None
+
+
+def show_message(message: str) -> None:
+    sys.stdout.write(f"\033[2J\033[Hgrid4x3 audio\n\n{message}\n")
+    sys.stdout.flush()
+    time.sleep(1.0)
+
+
+def show_loading() -> None:
+    sys.stdout.write("\033[2J\033[Hgrid4x3 audio\n\nLoading Windows audio devices…\n")
+    sys.stdout.flush()
+
+
+def run_menu() -> None:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise AudioError("the interactive menu requires a terminal")
+    original = termios.tcgetattr(sys.stdin.fileno())
+    try:
+        tty.setcbreak(sys.stdin.fileno())
+        while True:
+            show_loading()
+            snapshot = invoke_backend("list")
+            input_name = default_name(snapshot, "input")
+            output_name = default_name(snapshot, "output")
+            selected = choose(
+                "Choose what to change",
+                [
+                    f"Microphone input  —  {input_name}",
+                    f"Speaker output   —  {output_name}",
+                    "Refresh devices",
+                    "Close",
+                ],
+            )
+            if selected is None or selected == 3:
+                return
+            if selected == 2:
+                continue
+            kind = "input" if selected == 0 else "output"
+            endpoints = sorted(
+                (
+                    endpoint
+                    for endpoint in snapshot["endpoints"]
+                    if endpoint["kind"] == kind
+                ),
+                key=lambda endpoint: endpoint["name"].casefold(),
+            )
+            if not endpoints:
+                show_message(f"No active {kind} devices were found.")
+                continue
+            current = default_id(snapshot, kind).casefold()
+            current_index = next(
+                (
+                    index
+                    for index, endpoint in enumerate(endpoints)
+                    if endpoint["id"].casefold() == current
+                ),
+                0,
+            )
+            labels = [
+                ("● " if endpoint["id"].casefold() == current else "  ")
+                + endpoint["name"]
+                for endpoint in endpoints
+            ]
+            chosen = choose(
+                "Choose microphone input" if kind == "input" else "Choose speaker output",
+                labels,
+                current_index,
+            )
+            if chosen is None:
+                continue
+            target = endpoints[chosen]
+            if target["id"].casefold() == current:
+                show_message(f"Already using {target['name']}.")
+                continue
+            response = invoke_backend("set", kind, target["id"])
+            show_message(f"{kind.title()} changed to {response['name']}.")
+    finally:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, original)
+        sys.stdout.write("\033[0m\033[2J\033[H")
+        sys.stdout.flush()
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="action", required=True)
+    subparsers.add_parser("list", help="print active endpoints and defaults as JSON")
+    set_parser = subparsers.add_parser("set", help="set one Windows audio default")
+    set_parser.add_argument("kind", choices=("input", "output"))
+    set_parser.add_argument("id")
+    set_parser.add_argument("--dry-run", action="store_true")
+    subparsers.add_parser("menu", help="open the interactive endpoint picker")
+    return parser.parse_args()
+
+
+def main() -> None:
+    arguments = parse_arguments()
+    try:
+        if arguments.action == "list":
+            print(json.dumps(invoke_backend("list"), indent=2))
+        elif arguments.action == "set":
+            if not ENDPOINT_PATTERN.fullmatch(arguments.id):
+                raise AudioError("invalid Windows endpoint ID")
+            response = invoke_backend(
+                "set", arguments.kind, arguments.id, arguments.dry_run
+            )
+            print(json.dumps(response, indent=2))
+        else:
+            run_menu()
+    except AudioError as error:
+        fail(str(error))
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+
+
+if __name__ == "__main__":
+    main()

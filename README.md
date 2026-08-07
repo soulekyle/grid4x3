@@ -48,6 +48,7 @@ telemetry.
 - Perl 5 and `flock` (normally provided by Perl and util-linux on Linux)
 
 The optional voice feature additionally requires FFmpeg with PulseAudio input.
+The optional audio-device menu requires WSL and built-in Windows PowerShell.
 Its explicit setup command installs
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) into an isolated
 local environment and downloads an open Whisper model. The normal installer
@@ -106,6 +107,7 @@ After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
 | `A` | Open the metadata-only agent overview |
 | `S` | Toggle the left agent-status sidebar |
 | `V` | Listen once and route speech to a numbered terminal |
+| `M` | Choose the Windows microphone or speaker output |
 | Arrow keys | Move between panes |
 | `o` | Move to the next pane |
 
@@ -132,6 +134,20 @@ refuses to open while the window is zoomed. Select a listed agent key to close
 the sidebar, restore the grid, and focus that existing agent pane. Open the
 sidebar from the lead Codex pane and press `a` to restore the grid and open
 Codex's native `/agent` thread switcher.
+
+## Optional Windows audio menu
+
+Under WSL, press `Prefix` + `M` to open a keyboard-driven list of active
+Windows microphones and speaker outputs. The current multimedia default is
+marked with a dot. Use the arrow keys or `j`/`k`, press `Enter` to select, and
+press `Prefix` + `M` again, `q`, or `Escape` to close the popup. A selection
+updates the Console, Multimedia, and Communications defaults together so WSLg
+voice capture and Windows playback use the same chosen endpoints.
+
+The menu uses the built-in Windows PowerShell and Core Audio APIs. It installs
+no Windows module, requires no administrator access, stores no device names,
+and changes nothing until a device is selected. On non-WSL systems it exits
+with an explanatory message.
 
 ## Optional local voice routing
 
@@ -269,6 +285,7 @@ cannot restore process memory or live connections.
 ./tests/test-layout.sh
 ./tests/test-pane-bell.sh
 ./tests/test-voice.sh
+./tests/test-audio.sh
 python3 ./tests/test-completion-notify.py
 ./tests/test-privacy.sh
 ```
