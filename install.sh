@@ -14,6 +14,7 @@ command -v install >/dev/null 2>&1 || {
 install -d -m 0755 "$bin_dir" "$config_dir" "$shell_dir"
 install -m 0755 \
     "$repo_dir/bin/grid4x3" \
+    "$repo_dir/bin/grid4x3-audio" \
     "$repo_dir/bin/grid4x3-agents" \
     "$repo_dir/bin/grid4x3-menu" \
     "$repo_dir/bin/grid4x3-project-border" \
@@ -25,6 +26,9 @@ install -m 0755 \
     "$repo_dir/bin/tmux-pane-label" \
     "$repo_dir/bin/tmux-resurrect-save" \
     "$repo_dir/bin/tmux-status-autohide" \
+    "$bin_dir/"
+install -m 0644 \
+    "$repo_dir/bin/grid4x3-audio.ps1" \
     "$bin_dir/"
 install -m 0644 \
     "$repo_dir/tmux/grid4x3.conf" \

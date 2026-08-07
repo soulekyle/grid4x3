@@ -13,6 +13,7 @@ HOME="$test_home" XDG_CONFIG_HOME="$test_config" \
 
 for command in \
     grid4x3 \
+    grid4x3-audio \
     grid4x3-agents \
     grid4x3-menu \
     grid4x3-project-border \
@@ -27,6 +28,10 @@ for command in \
     cmp "$repo_dir/bin/$command" "$test_home/.local/bin/$command"
     [[ -x "$test_home/.local/bin/$command" ]]
 done
+
+cmp "$repo_dir/bin/grid4x3-audio.ps1" \
+    "$test_home/.local/bin/grid4x3-audio.ps1"
+[[ ! -x "$test_home/.local/bin/grid4x3-audio.ps1" ]]
 
 cmp \
     "$repo_dir/shell/grid4x3-notify.bash" \

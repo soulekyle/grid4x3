@@ -9,6 +9,7 @@ shellcheck \
     "$repo_dir/bin/grid4x3-menu" \
     "$repo_dir/bin/grid4x3-project-menu" \
     "$repo_dir/tests/test-voice.sh" \
+    "$repo_dir/tests/test-audio.sh" \
     "$repo_dir/bin/tmux-resurrect-save" \
     "$repo_dir/bin/tmux-status-autohide" \
     "$repo_dir/shell/grid4x3-notify.bash" \
@@ -21,6 +22,7 @@ shellcheck \
 
 python3 - \
     "$repo_dir/bin/tmux-pane-label" \
+    "$repo_dir/bin/grid4x3-audio" \
     "$repo_dir/bin/grid4x3-voice" \
     "$repo_dir/bin/grid4x3-voice-server" <<'PY'
 import ast
@@ -86,6 +88,12 @@ if grep -Eq "\\\$HOME|#\\{HOME\\}|~/" <<<"$voice_binding"; then
     echo "FAIL static: voice popup retained an unresolved home path" >&2
     exit 1
 fi
+audio_binding="$(tmux -L "grid4x3-config-$$" list-keys -T prefix M)"
+grep -Fq "$HOME/.local/bin/grid4x3-audio menu" <<<"$audio_binding"
+if grep -Fq -- '-c "#{client_tty}"' <<<"$audio_binding"; then
+    echo "FAIL static: audio popup retained an unexpanded client target" >&2
+    exit 1
+fi
 tmux -L "grid4x3-config-$$" list-keys -T prefix h |
     grep -Fq 'grid4x3-menu'
 tmux -L "grid4x3-config-$$" list-keys -T prefix C-b |
@@ -119,6 +127,13 @@ GRID4X3_MENU_DRY_RUN=1 \
     "$window_id" \
     "$pane_id" |
     grep -Fq 'grid4x3-voice'
+GRID4X3_MENU_DRY_RUN=1 \
+    "$repo_dir/bin/grid4x3-menu" \
+    /dev/ttys999 \
+    "$socket_path" \
+    "$window_id" \
+    "$pane_id" |
+    grep -Fq 'grid4x3-audio'
 GRID4X3_MENU_DRY_RUN=1 \
     "$repo_dir/bin/grid4x3-project-menu" \
     /dev/ttys999 \
