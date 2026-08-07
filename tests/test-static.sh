@@ -23,6 +23,8 @@ shellcheck \
 python3 - \
     "$repo_dir/bin/tmux-pane-label" \
     "$repo_dir/bin/grid4x3-audio" \
+    "$repo_dir/bin/grid4x3-speech-player" \
+    "$repo_dir/bin/grid4x3-speech-server" \
     "$repo_dir/bin/grid4x3-voice" \
     "$repo_dir/bin/grid4x3-voice-server" <<'PY'
 import ast
@@ -86,6 +88,8 @@ if grep -Eq "\\\$HOME|#\\{HOME\\}|~/" <<<"$voice_binding"; then
     echo "FAIL static: Jarvis binding retained an unresolved home path" >&2
     exit 1
 fi
+tmux -L "grid4x3-config-$$" list-keys -T prefix X |
+    grep -Fq 'grid4x3-voice speech-stop'
 audio_binding="$(tmux -L "grid4x3-config-$$" list-keys -T prefix M)"
 grep -Fq "$HOME/.local/bin/grid4x3-audio menu" <<<"$audio_binding"
 if grep -Fq -- '-c "#{client_tty}"' <<<"$audio_binding"; then

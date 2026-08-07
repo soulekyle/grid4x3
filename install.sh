@@ -19,6 +19,8 @@ install -m 0755 \
     "$repo_dir/bin/grid4x3-menu" \
     "$repo_dir/bin/grid4x3-project-border" \
     "$repo_dir/bin/grid4x3-project-menu" \
+    "$repo_dir/bin/grid4x3-speech-player" \
+    "$repo_dir/bin/grid4x3-speech-server" \
     "$repo_dir/bin/grid4x3-voice" \
     "$repo_dir/bin/grid4x3-voice-server" \
     "$repo_dir/bin/tmux-completion-notify" \
@@ -29,6 +31,7 @@ install -m 0755 \
     "$bin_dir/"
 install -m 0644 \
     "$repo_dir/bin/grid4x3-audio.ps1" \
+    "$repo_dir/bin/grid4x3-speech-player.ps1" \
     "$bin_dir/"
 install -m 0644 \
     "$repo_dir/tmux/grid4x3.conf" \

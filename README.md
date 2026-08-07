@@ -32,7 +32,7 @@ duplicate.
 - Done/failed completion markers with a pane inbox
 - A discoverable shortcut menu
 - On-demand agent overview and reversible left status sidebar
-- Optional local Jarvis routing by terminal number or title
+- Optional local Jarvis routing and Piper replies by terminal number or title
 - Optional tmux-resurrect and tmux-continuum integration
 - Isolated install, layout, label, agent, voice, static-analysis, and privacy checks
 
@@ -48,11 +48,14 @@ telemetry.
 - Perl 5 and `flock` (normally provided by Perl and util-linux on Linux)
 
 The optional voice feature additionally requires FFmpeg with PulseAudio input.
+Voice replies use built-in Windows PowerShell under WSL, or `paplay`,
+`pw-play`, `aplay`, or `ffplay` on native Linux.
 The optional audio-device menu requires WSL and built-in Windows PowerShell.
 Its explicit setup command installs
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) into an isolated
-local environment and downloads an open Whisper model. The normal installer
-does neither.
+local environment, installs [Piper](https://github.com/OHF-Voice/piper1-gpl),
+and downloads the selected Whisper and Piper models. The normal installer does
+none of these.
 
 ## Install
 
@@ -106,7 +109,8 @@ After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
 | `U` | Clear every completion marker |
 | `A` | Open the metadata-only agent overview |
 | `S` | Toggle the left agent-status sidebar |
-| `V` | Listen once and route speech to a numbered terminal |
+| `V` | Toggle the popup-free Jarvis listener |
+| `X` | Stop the current Piper voice reply |
 | `M` | Choose the Windows microphone or speaker output |
 | Arrow keys | Move between panes |
 | `o` | Move to the next pane |
@@ -159,6 +163,12 @@ grid4x3-voice setup --device auto
 grid4x3-voice doctor
 ```
 
+Setup also installs Piper in the same private runtime and downloads the
+`en_US-norman-medium` reply voice. Existing Jarvis installations can add only
+the reply layer with `grid4x3-voice setup-tts`. Override the Piper voice during
+either setup with `--tts-voice`; review that voice's model card before using a
+different model.
+
 On a CUDA-capable machine, automatic setup selects the accurate `large-v3`
 model with float16 inference. CPU-only setup selects `small.en` with int8
 inference. Override either choice with `--device`, `--model`, or
@@ -192,6 +202,26 @@ punctuation and shell metacharacters are literal. Recognized agent programs
 automatically. Every other program receives the paste without Enter, leaving
 dictated shell commands inert for review.
 
+A spoken request to a recognized agent includes a one-time instruction to send
+one short completion summary to `grid4x3-voice say`. The agent writes that
+summary to standard input; `grid4x3-voice` does not accept speech text as a
+command argument, save it to a transcript, or recover it by scraping terminal
+history. The local Piper broker loads on demand and exits after its idle
+timeout. Under WSL, Windows' built-in synchronous WAV player follows the
+speaker chosen with `Prefix` + `M`.
+
+Voice replies are limited to 600 characters and reject URLs, paths, inline
+code, and common secret-like values. They are for short, non-sensitive final
+summaries—not arbitrary pane output, progress chatter, questions, or failed and
+blocked work. During playback the wake detector keeps draining the microphone
+but pauses prediction, then waits through the speaker tail before listening
+again. This prevents Piper from waking Jarvis on the same machine. Press
+`Prefix` + `X` to stop the current reply. A manual local test is:
+
+```bash
+printf '%s\n' 'Grid four by three voice replies are ready.' | grid4x3-voice say
+```
+
 The listener uses openWakeWord's included `hey_jarvis` model. Saying only
 `Jarvis` can work, but `Hey Jarvis` is the more reliable trigger for the stock
 model. Whisper starts on the first command, stays warm for its idle timeout,
@@ -205,10 +235,15 @@ grid4x3-voice check-mic
 ```
 
 `grid4x3-voice wake-status` reports whether the listener is running, and
-`grid4x3-voice wake-stop` disables it. openWakeWord's code is Apache-2.0, while
+`grid4x3-voice wake-stop` disables it. `grid4x3-voice speech-status` reports
+whether Piper is ready or speaking; `speech-stop` stops playback and releases
+the broker. openWakeWord's code is Apache-2.0, while
 its included pretrained models—including Hey Jarvis—are CC BY-NC-SA 4.0 and
 intended for noncommercial use. grid4x3 downloads the model during setup and
-does not redistribute it.
+does not redistribute it. Piper is installed as a separate GPL-3.0-or-later
+runtime dependency. The default Norman voice was trained from scratch on
+public-domain LibriVox recordings; its model and model card are downloaded at
+setup time and are not redistributed by grid4x3.
 
 ## Completion markers
 

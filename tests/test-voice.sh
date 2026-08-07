@@ -15,6 +15,10 @@ cleanup() {
         kill "$server_pid" >/dev/null 2>&1 || true
         wait "$server_pid" >/dev/null 2>&1 || true
     fi
+    if [[ -n "${speech_server_pid:-}" ]]; then
+        kill "$speech_server_pid" >/dev/null 2>&1 || true
+        wait "$speech_server_pid" >/dev/null 2>&1 || true
+    fi
     tmux -S "$socket" kill-server >/dev/null 2>&1 || true
     rm -rf -- "$test_dir"
 }
@@ -70,6 +74,21 @@ should_start = voice["should_start_speech"]
 assert not should_start(0.2, [True] * 20, 0.6, 9)
 assert not should_start(0.8, [True] * 4 + [False] * 16, 0.6, 9)
 assert should_start(0.8, [False] * 8 + [True] * 12, 0.6, 9)
+
+sanitize = voice["sanitize_speech_text"]
+assert sanitize("  The tests passed.\n") == "The tests passed."
+for unsafe in (
+    "See https://example.com",
+    "Changed /" "home/person/private.txt",
+    "token=very-secret-value",
+    "Run `git status`",
+):
+    try:
+        sanitize(unsafe)
+    except voice["VoiceError"]:
+        pass
+    else:
+        raise AssertionError(f"unsafe speech was accepted: {unsafe}")
 PY
 
 cat >"$test_dir/fake-ffmpeg" <<'PY'
@@ -184,6 +203,15 @@ GRID4X3_VOICE_AGENT_COMMANDS=codex \
 sleep 0.1
 tmux -S "$socket" capture-pane -p -t "$pane_eleven" |
     grep -Fq 'inspect the title route'
+
+# A spoken route to a recognized agent adds an explicit one-time Piper handoff.
+# Normal typed/CLI routing remains unchanged and no terminal output is scraped.
+GRID4X3_VOICE_AGENT_COMMANDS=codex \
+    "$repo_dir/bin/grid4x3-voice" route "$socket" "$window_id" \
+    --voice-reply 'terminal eleven, report back by voice' >/dev/null
+sleep 0.1
+tmux -S "$socket" capture-pane -p -t "$pane_eleven" |
+    grep -Fq 'grid4x3-voice say'
 
 tmux -S "$socket" select-pane -t "$pane_twelve" -T 'release review'
 if GRID4X3_VOICE_AGENT_COMMANDS=codex \
@@ -307,4 +335,83 @@ assert response["text"] == "terminal eleven, protocol test"
 assert response["average_log_probability"] == -0.1
 PY
 
-printf 'PASS voice: slots title-parser key-noise-guard safe-routing submit-policy local-protocol\n'
+# Exercise the separate Piper broker with a synthetic voice and player. Text is
+# delivered only over a private Unix socket, and the wake-suspension marker is
+# present during playback and removed afterward.
+mkdir -p "$test_dir/fake-piper/piper" "$test_dir/piper-models" \
+    "$test_dir/speech-runtime"
+chmod 0700 "$test_dir/speech-runtime"
+cat >"$test_dir/fake-piper/piper/__init__.py" <<'PY'
+class Voice:
+    def synthesize_wav(self, text, wav_file):
+        assert text == "The requested work is complete."
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(22050)
+        wav_file.writeframes(b"\x00\x00" * 220)
+
+
+class PiperVoice:
+    @staticmethod
+    def load(path, use_cuda=False):
+        assert path.endswith("en_US-norman-medium.onnx")
+        assert use_cuda is False
+        return Voice()
+PY
+printf 'model' >"$test_dir/piper-models/en_US-norman-medium.onnx"
+printf '{}' >"$test_dir/piper-models/en_US-norman-medium.onnx.json"
+cat >"$test_dir/fake-player" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ -f "$GRID4X3_TEST_ACTIVE" ]]
+IFS= read -r wav_path
+[[ -f "$wav_path" ]]
+printf '%s\n' "$wav_path" >"$GRID4X3_TEST_PLAYER_CALL"
+SH
+chmod 0755 "$test_dir/fake-player"
+speech_socket="$test_dir/speech-runtime/speech.sock"
+speech_pid_file="$test_dir/speech-runtime/speech.pid"
+speech_active_file="$test_dir/speech-runtime/speech-active"
+GRID4X3_TEST_ACTIVE="$speech_active_file" \
+GRID4X3_TEST_PLAYER_CALL="$test_dir/player-call" \
+PYTHONPATH="$test_dir/fake-piper" \
+    python3 "$repo_dir/bin/grid4x3-speech-server" \
+    --serve \
+    --socket "$speech_socket" \
+    --pid-file "$speech_pid_file" \
+    --active-file "$speech_active_file" \
+    --voice en_US-norman-medium \
+    --model-dir "$test_dir/piper-models" \
+    --player "$test_dir/fake-player" \
+    --idle-timeout 30 &
+speech_server_pid=$!
+for _ in {1..50}; do
+    [[ -S "$speech_socket" ]] && break
+    sleep 0.02
+done
+[[ -S "$speech_socket" ]]
+python3 - "$speech_socket" <<'PY'
+import json
+import socket
+import sys
+
+
+def request(payload):
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(sys.argv[1])
+    client.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+    response = json.loads(client.makefile("rb").readline())
+    client.close()
+    return response
+
+
+assert request({"action": "ping"}) == {"ok": True}
+assert request(
+    {"action": "speak", "text": "The requested work is complete."}
+) == {"ok": True}
+PY
+[[ -s "$test_dir/player-call" ]]
+grep -Fq -- '/reply.wav' "$test_dir/player-call"
+[[ ! -e "$speech_active_file" ]]
+
+printf 'PASS voice: slots title-parser safe-routing voice-handoff local-stt-and-tts-protocols\n'
