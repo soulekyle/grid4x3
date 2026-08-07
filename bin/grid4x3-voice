@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local push-to-talk routing for a twelve-pane grid4x3 window."""
+"""Local wake-word routing for a twelve-pane grid4x3 window."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import tempfile
 import time
 import wave
 from array import array
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn
@@ -28,9 +29,34 @@ SAMPLE_RATE = 16_000
 SAMPLE_WIDTH = 2
 FRAME_MILLISECONDS = 20
 FRAME_BYTES = SAMPLE_RATE * SAMPLE_WIDTH * FRAME_MILLISECONDS // 1000
+WAKE_FRAME_MILLISECONDS = 80
+WAKE_FRAME_BYTES = SAMPLE_RATE * SAMPLE_WIDTH * WAKE_FRAME_MILLISECONDS // 1000
 START_WINDOW_SECONDS = 0.4
 DEFAULT_AGENT_COMMANDS = {"aider", "claude", "codex", "gemini", "opencode"}
+DEFAULT_TTS_VOICE = "en_US-norman-medium"
+PIPER_VERSION = "1.5.0"
+MAX_SPEECH_CHARACTERS = 600
+SAFE_VOICE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+UNSAFE_SPEECH_PATTERNS = (
+    re.compile(r"https?://|www\.", re.IGNORECASE),
+    re.compile(r"(?:^|\s)/(?:home|root|mnt|etc|var|run|tmp)/\S+"),
+    re.compile(r"\b[A-Za-z]:\\\S+"),
+    re.compile(r"```|`[^`]+`"),
+    re.compile(
+        r"\b(?:api[_ -]?key|password|secret|token|credential)\s*[:=]\s*\S+",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,})\b"),
+    re.compile(r"\b[A-Fa-f0-9]{40,}\b"),
+)
+VOICE_REPLY_INSTRUCTION = (
+    "\n\n[Grid4x3 voice reply: When this request is genuinely complete, send one "
+    "short, non-sensitive plain-language summary through local Piper with "
+    "`printf '%s\\n' 'your summary' | grid4x3-voice say`. Do not speak secrets, "
+    "code, URLs, file paths, progress updates, questions, blocked work, or failures.]"
+)
 NUMBER_WORDS = {
+    "zero": 0,
     "one": 1,
     "two": 2,
     "three": 3,
@@ -43,11 +69,22 @@ NUMBER_WORDS = {
     "ten": 10,
     "eleven": 11,
     "twelve": 12,
+    "thirteen": 13,
 }
-ROUTE_PATTERN = re.compile(
+NUMBER_ROUTE_PATTERN = re.compile(
     r"^\s*(?:terminal|pane)\s+(?:number\s+)?"
-    r"(?P<number>\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+    r"(?P<number>\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen)"
     r"(?:\s*[,;:.!?-]\s*|\s+)(?P<prompt>\S(?:.*\S)?)\s*$",
+    re.IGNORECASE,
+)
+NUMBER_DESTINATION_PREFIX_PATTERN = re.compile(
+    r"^\s*(?:terminal|pane)\s+(?:number\s+)?"
+    r"(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen)\b",
+    re.IGNORECASE,
+)
+TITLE_ROUTE_PATTERN = re.compile(
+    r"^\s*(?:terminal|pane)\s+(?P<title>\S(?:.*?\S)?)"
+    r"\s*[,;:]\s*(?P<prompt>\S(?:.*\S)?)\s*$",
     re.IGNORECASE,
 )
 LAYOUT_LEAF_PATTERN = re.compile(
@@ -68,6 +105,8 @@ class Pane:
     slot: str
     sidebar: str
     command: str
+    label: str
+    title: str
 
 
 @dataclass(frozen=True)
@@ -77,6 +116,11 @@ class VoiceConfig:
     compute_type: str
     language: str
     initial_prompt: str
+    wake_enabled: bool = False
+    wake_word: str = "hey_jarvis"
+    wake_threshold: float = 0.5
+    wake_vad_threshold: float = 0.35
+    tts_voice: str = DEFAULT_TTS_VOICE
 
 
 def fail(message: str) -> NoReturn:
@@ -120,9 +164,10 @@ def runtime_root() -> Path:
         details = path.lstat()
         if path.is_symlink() or not path.is_dir() or details.st_uid != os.getuid():
             raise VoiceError("voice runtime directory is not a private owned directory")
+        if details.st_mode & 0o077:
+            path.chmod(0o700)
     else:
         path.mkdir(mode=0o700, parents=True)
-    path.chmod(0o700)
     return path
 
 
@@ -130,6 +175,20 @@ def server_path() -> Path:
     override = os.environ.get("GRID4X3_VOICE_SERVER")
     return Path(override) if override else Path(__file__).with_name(
         "grid4x3-voice-server"
+    )
+
+
+def speech_server_path() -> Path:
+    override = os.environ.get("GRID4X3_SPEECH_SERVER")
+    return Path(override) if override else Path(__file__).with_name(
+        "grid4x3-speech-server"
+    )
+
+
+def speech_player_path() -> Path:
+    override = os.environ.get("GRID4X3_VOICE_PLAYER")
+    return Path(override) if override else Path(__file__).with_name(
+        "grid4x3-speech-player"
     )
 
 
@@ -141,8 +200,32 @@ def model_dir() -> Path:
     return data_root() / "models"
 
 
+def piper_model_dir() -> Path:
+    return data_root() / "piper"
+
+
 def socket_path() -> Path:
     return runtime_root() / "voice.sock"
+
+
+def speech_socket_path() -> Path:
+    return runtime_root() / "speech.sock"
+
+
+def speech_pid_path() -> Path:
+    return runtime_root() / "speech.pid"
+
+
+def speech_active_path() -> Path:
+    return runtime_root() / "speech-active"
+
+
+def wake_pid_path() -> Path:
+    return runtime_root() / "wake.pid"
+
+
+def wake_state_path() -> Path:
+    return runtime_root() / "wake-state.json"
 
 
 def load_config() -> VoiceConfig:
@@ -151,6 +234,9 @@ def load_config() -> VoiceConfig:
         raise VoiceError("voice is not configured; run 'grid4x3-voice setup'")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        wake_enabled = raw.get("wake_enabled", False)
+        if not isinstance(wake_enabled, bool):
+            raise TypeError("wake_enabled must be true or false")
         config = VoiceConfig(
             model=str(raw["model"]),
             device=str(raw["device"]),
@@ -162,11 +248,24 @@ def load_config() -> VoiceConfig:
                     "Terminal one through terminal twelve. grid4x3, tmux, Codex, Claude.",
                 )
             ),
+            wake_enabled=wake_enabled,
+            wake_word=str(raw.get("wake_word", "hey_jarvis")),
+            wake_threshold=float(raw.get("wake_threshold", 0.5)),
+            wake_vad_threshold=float(raw.get("wake_vad_threshold", 0.35)),
+            tts_voice=str(raw.get("tts_voice", DEFAULT_TTS_VOICE)),
         )
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise VoiceError(f"invalid voice configuration: {error}") from error
     if config.device not in {"cpu", "cuda"}:
         raise VoiceError("voice configuration has an invalid device")
+    if config.wake_word != "hey_jarvis":
+        raise VoiceError("voice configuration has an unsupported wake word")
+    if not 0 < config.wake_threshold <= 1:
+        raise VoiceError("wake-word threshold must be between 0 and 1")
+    if not 0 <= config.wake_vad_threshold <= 1:
+        raise VoiceError("wake-word VAD threshold must be between 0 and 1")
+    if not SAFE_VOICE_NAME_PATTERN.fullmatch(config.tts_voice):
+        raise VoiceError("voice configuration has an invalid Piper voice name")
     return config
 
 
@@ -183,6 +282,11 @@ def write_config(config: VoiceConfig) -> None:
                 "compute_type": config.compute_type,
                 "language": config.language,
                 "initial_prompt": config.initial_prompt,
+                "wake_enabled": config.wake_enabled,
+                "wake_word": config.wake_word,
+                "wake_threshold": config.wake_threshold,
+                "wake_vad_threshold": config.wake_vad_threshold,
+                "tts_voice": config.tts_voice,
             },
             indent=2,
         )
@@ -225,13 +329,14 @@ def list_voice_panes(socket_name: str, window: str) -> list[Pane]:
         window,
         "-F",
         "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{@grid4x3_slot}\t"
-        "#{@grid4x3_agents_sidebar}\t#{pane_current_command}",
+        "#{@grid4x3_agents_sidebar}\t#{pane_current_command}\t"
+        "#{@pane_label}\t#{pane_title}",
         capture=True,
     )
     panes: list[Pane] = []
     for row in output.splitlines():
-        fields = row.split("\t", 5)
-        if len(fields) != 6:
+        fields = row.split("\t", 7)
+        if len(fields) != 8:
             raise VoiceError("tmux returned malformed pane metadata")
         try:
             pane = Pane(
@@ -241,6 +346,8 @@ def list_voice_panes(socket_name: str, window: str) -> list[Pane]:
                 slot=fields[3],
                 sidebar=fields[4],
                 command=fields[5],
+                label=fields[6],
+                title=fields[7],
             )
         except ValueError as error:
             raise VoiceError("tmux returned invalid pane coordinates") from error
@@ -328,20 +435,87 @@ def ensure_slots(socket_name: str, window: str) -> list[Pane]:
     return panes
 
 
-def parse_route(transcript: str) -> tuple[int, str]:
-    match = ROUTE_PATTERN.fullmatch(transcript)
-    if not match:
+def normalize_title(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", value.casefold()))
+
+
+def pane_title_aliases(pane: Pane) -> set[str]:
+    aliases = {normalize_title(pane.label), normalize_title(pane.title)}
+    if "|" in pane.title:
+        aliases.add(normalize_title(pane.title.rsplit("|", 1)[1]))
+    return {alias for alias in aliases if alias}
+
+
+def parse_route(transcript: str) -> tuple[int | str, str]:
+    number_match = NUMBER_ROUTE_PATTERN.fullmatch(transcript)
+    if number_match:
+        raw_number = number_match.group("number").lower()
+        number = int(raw_number) if raw_number.isdigit() else NUMBER_WORDS[raw_number]
+        if not 1 <= number <= 12:
+            raise VoiceError("terminal destination must be between 1 and 12")
+        return number, number_match.group("prompt").strip()
+
+    title_match = TITLE_ROUTE_PATTERN.fullmatch(transcript)
+    if title_match:
+        title = normalize_title(title_match.group("title"))
+        prompt = title_match.group("prompt").strip()
+        if not title:
+            raise VoiceError("the spoken terminal title is empty")
+        if not prompt:
+            raise VoiceError("the spoken prompt is empty")
+        return title, prompt
+
+    raise VoiceError(
+        "say 'terminal eleven, ...' or 'terminal project title, ...'"
+    )
+
+
+def resolve_destination(destination: int | str, panes: list[Pane]) -> Pane:
+    if isinstance(destination, int):
+        matches = [pane for pane in panes if pane.slot == str(destination)]
+        if len(matches) != 1:
+            raise VoiceError(f"terminal {destination} does not have one unique pane")
+        return matches[0]
+
+    matches = [pane for pane in panes if destination in pane_title_aliases(pane)]
+    if not matches:
+        raise VoiceError(f"no terminal has the title '{destination}'")
+    if len(matches) > 1:
+        raise VoiceError(f"terminal title '{destination}' is ambiguous")
+    return matches[0]
+
+
+def parse_title_prefix(transcript: str, panes: list[Pane]) -> tuple[str, str]:
+    prefix = re.match(r"^\s*(?:terminal|pane)\s+", transcript, re.IGNORECASE)
+    if not prefix:
+        raise VoiceError("the command must begin with terminal or pane")
+    remainder = transcript[prefix.end() :]
+    tokens = list(re.finditer(r"[a-z0-9]+", remainder.casefold()))
+    candidates: list[tuple[int, str, Pane]] = []
+    for pane in panes:
+        for alias in pane_title_aliases(pane):
+            alias_tokens = alias.split()
+            if len(tokens) <= len(alias_tokens):
+                continue
+            spoken = [match.group(0) for match in tokens[: len(alias_tokens)]]
+            if spoken == alias_tokens:
+                candidates.append((len(alias_tokens), alias, pane))
+    if not candidates:
         raise VoiceError(
-            "say 'terminal eleven, ...' with a destination from one through twelve"
+            "say an exact terminal title, then pause briefly before the prompt"
         )
-    raw_number = match.group("number").lower()
-    number = int(raw_number) if raw_number.isdigit() else NUMBER_WORDS[raw_number]
-    if not 1 <= number <= 12:
-        raise VoiceError("terminal destination must be between 1 and 12")
-    prompt = match.group("prompt").strip()
+
+    longest = max(length for length, _alias, _pane in candidates)
+    best = [candidate for candidate in candidates if candidate[0] == longest]
+    pane_ids = {candidate[2].pane_id for candidate in best}
+    alias = best[0][1]
+    if len(pane_ids) != 1:
+        raise VoiceError(f"terminal title '{alias}' is ambiguous")
+    prompt_start = tokens[longest - 1].end()
+    prompt = remainder[prompt_start:].lstrip(" \t,;:.!?-").strip()
     if not prompt:
         raise VoiceError("the spoken prompt is empty")
-    return number, prompt
+    return alias, prompt
 
 
 def configured_agent_commands() -> set[str]:
@@ -351,13 +525,30 @@ def configured_agent_commands() -> set[str]:
     return {part.strip() for part in raw.split(",") if part.strip()}
 
 
-def route_transcript(socket_name: str, window: str, transcript: str) -> str:
-    slot, prompt = parse_route(transcript)
+def route_transcript(
+    socket_name: str,
+    window: str,
+    transcript: str,
+    request_voice_reply: bool = False,
+) -> str:
     panes = ensure_slots(socket_name, window)
-    matches = [pane for pane in panes if pane.slot == str(slot)]
-    if len(matches) != 1:
-        raise VoiceError(f"terminal {slot} does not have one unique pane")
-    target = matches[0]
+    if NUMBER_DESTINATION_PREFIX_PATTERN.match(transcript):
+        destination, prompt = parse_route(transcript)
+    else:
+        try:
+            destination, prompt = parse_route(transcript)
+        except VoiceError:
+            destination, prompt = parse_title_prefix(transcript, panes)
+    target = resolve_destination(destination, panes)
+    destination_name = (
+        f"terminal {target.slot}"
+        if isinstance(destination, int)
+        else f"terminal {destination} ({target.slot})"
+    )
+    command = Path(target.command).name
+    delivered_prompt = prompt
+    if request_voice_reply and command in configured_agent_commands():
+        delivered_prompt += VOICE_REPLY_INSTRUCTION
 
     buffer_name = f"grid4x3-voice-{os.getpid()}-{time.monotonic_ns()}"
     try:
@@ -367,7 +558,7 @@ def route_transcript(socket_name: str, window: str, transcript: str) -> str:
             "-b",
             buffer_name,
             "-",
-            input_text=prompt,
+            input_text=delivered_prompt,
         )
         tmux_command(
             socket_name,
@@ -385,13 +576,12 @@ def route_transcript(socket_name: str, window: str, transcript: str) -> str:
             pass
         raise
 
-    command = Path(target.command).name
     if command in configured_agent_commands():
         tmux_command(socket_name, "send-keys", "-t", target.pane_id, "Enter")
-        receipt = f"Sent to terminal {slot} ({command})"
+        receipt = f"Sent to {destination_name} ({command})"
     else:
         receipt = (
-            f"Pasted into terminal {slot} ({command or 'unknown'}); "
+            f"Pasted into {destination_name} ({command or 'unknown'}); "
             "review it there and press Enter"
         )
     tmux_command(socket_name, "display-message", "-t", window, receipt)
@@ -594,6 +784,367 @@ def capture_audio(manual_stop: bool = False) -> tuple[Path, Path]:
     return private_dir, audio_path
 
 
+def open_microphone() -> subprocess.Popen[bytes]:
+    ffmpeg = shutil.which(os.environ.get("GRID4X3_VOICE_FFMPEG", "ffmpeg"))
+    if not ffmpeg:
+        raise VoiceError("FFmpeg is required for microphone capture")
+    source = os.environ.get("GRID4X3_VOICE_AUDIO_SOURCE", "default")
+    process = subprocess.Popen(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "pulse",
+            "-i",
+            source,
+            "-ac",
+            "1",
+            "-ar",
+            str(SAMPLE_RATE),
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if process.stdout is None or process.stderr is None:
+        stop_process(process)
+        raise VoiceError("could not open microphone capture pipes")
+    return process
+
+
+def write_audio_frames(frames: list[bytes]) -> tuple[Path, Path]:
+    private_dir = Path(tempfile.mkdtemp(prefix="voice-", dir=runtime_root()))
+    private_dir.chmod(0o700)
+    audio_path = private_dir / "utterance.wav"
+    with wave.open(str(audio_path), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(SAMPLE_WIDTH)
+        output.setframerate(SAMPLE_RATE)
+        output.writeframes(b"".join(frames))
+    audio_path.chmod(0o600)
+    return private_dir, audio_path
+
+
+def command_after_wake(
+    process: subprocess.Popen[bytes], baseline_levels: list[int]
+) -> list[bytes]:
+    if process.stdout is None or process.stderr is None:
+        raise VoiceError("microphone capture is unavailable")
+    try:
+        start_timeout = float(os.environ.get("GRID4X3_VOICE_START_TIMEOUT", "8"))
+        max_seconds = float(os.environ.get("GRID4X3_VOICE_MAX_SECONDS", "45"))
+        silence_seconds = float(os.environ.get("GRID4X3_VOICE_END_SILENCE", "0.8"))
+        threshold_override = os.environ.get("GRID4X3_VOICE_RMS_THRESHOLD")
+        threshold = int(threshold_override) if threshold_override else None
+    except ValueError as error:
+        raise VoiceError("invalid numeric microphone configuration") from error
+    if start_timeout <= 0 or max_seconds <= start_timeout or silence_seconds <= 0:
+        raise VoiceError("invalid microphone timing configuration")
+    if threshold is not None and threshold <= 0:
+        raise VoiceError("microphone RMS threshold must be positive")
+
+    if threshold is None:
+        ordered = sorted(baseline_levels)
+        baseline = ordered[max(0, len(ordered) // 5 - 1)] if ordered else 0
+        active_threshold = max(250, min(1800, baseline * 3 + 100))
+    else:
+        active_threshold = threshold
+
+    frames: list[bytes] = []
+    recent_voice: deque[bool] = deque(maxlen=5)
+    heard_speech = False
+    voiced_frames = 0
+    silent_frames = 0
+    required_start_frames = 2
+    minimum_voice_frames = 3
+    end_silence_frames = max(
+        1, int(silence_seconds * 1000 / WAKE_FRAME_MILLISECONDS)
+    )
+    started_at = time.monotonic()
+
+    while time.monotonic() - started_at < max_seconds:
+        frame = process.stdout.read(WAKE_FRAME_BYTES)
+        if len(frame) != WAKE_FRAME_BYTES:
+            detail = process.stderr.read().decode("utf-8", errors="replace").strip()
+            if detail:
+                raise VoiceError(f"microphone capture failed: {detail.splitlines()[-1]}")
+            raise VoiceError("microphone capture stopped")
+        frames.append(frame)
+        active = frame_rms(frame) >= active_threshold
+        recent_voice.append(active)
+        if not heard_speech and sum(recent_voice) >= required_start_frames:
+            heard_speech = True
+            voiced_frames = sum(recent_voice)
+        elif heard_speech:
+            if active:
+                voiced_frames += 1
+                silent_frames = 0
+            else:
+                silent_frames += 1
+            if (
+                voiced_frames >= minimum_voice_frames
+                and silent_frames >= end_silence_frames
+            ):
+                return frames
+        if not heard_speech and time.monotonic() - started_at >= start_timeout:
+            raise VoiceError("no command was heard after Jarvis")
+    raise VoiceError("the spoken command reached the maximum recording length")
+
+
+def write_wake_state(status: str, socket_name: str, window: str) -> None:
+    path = wake_state_path()
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "status": status,
+                "socket": socket_name,
+                "window": window,
+            },
+            separators=(",", ":"),
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def read_wake_pid() -> int | None:
+    try:
+        value = int(wake_pid_path().read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    return value if value > 0 else None
+
+
+def wake_process_matches(pid: int) -> bool:
+    try:
+        arguments = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    expected = str(Path(__file__).resolve()).encode()
+    return expected in arguments and b"wake-daemon" in arguments
+
+
+def wake_running() -> bool:
+    pid = read_wake_pid()
+    return pid is not None and wake_process_matches(pid)
+
+
+def wake_target_matches(socket_name: str, window: str) -> bool:
+    try:
+        state = json.loads(wake_state_path().read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return False
+    return state.get("socket") == socket_name and state.get("window") == window
+
+
+def clear_stale_wake_files() -> None:
+    if wake_running():
+        return
+    for path in (wake_pid_path(), wake_state_path()):
+        try:
+            if path.exists() and path.lstat().st_uid == os.getuid():
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def display_voice_message(socket_name: str, window: str, message: str) -> None:
+    try:
+        tmux_command(socket_name, "display-message", "-t", window, message)
+    except VoiceError:
+        pass
+
+
+def speech_is_active() -> bool:
+    path = speech_active_path()
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return False
+    return path.is_file() and not path.is_symlink() and details.st_uid == os.getuid()
+
+
+def wake_daemon(socket_name: str, window: str) -> None:
+    config = load_config()
+    if not config.wake_enabled:
+        raise VoiceError("Jarvis listener is disabled")
+    ensure_slots(socket_name, window)
+
+    try:
+        import numpy  # type: ignore[import-not-found]
+        from openwakeword.model import Model  # type: ignore[import-not-found]
+    except ImportError as error:
+        raise VoiceError("wake-word runtime is missing; rerun voice setup") from error
+
+    stopping = False
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    wake_pid_path().write_text(f"{os.getpid()}\n", encoding="utf-8")
+    wake_pid_path().chmod(0o600)
+    write_wake_state("starting", socket_name, window)
+
+    model = Model(
+        wakeword_models=[config.wake_word],
+        inference_framework="onnx",
+        vad_threshold=config.wake_vad_threshold,
+    )
+    process = open_microphone()
+    write_wake_state("ready", socket_name, window)
+    baseline_levels: deque[int] = deque(maxlen=40)
+    wake_suspended = False
+
+    try:
+        while not stopping:
+            if process.stdout is None:
+                raise VoiceError("microphone capture is unavailable")
+            frame = process.stdout.read(WAKE_FRAME_BYTES)
+            if len(frame) != WAKE_FRAME_BYTES:
+                detail = (
+                    process.stderr.read().decode("utf-8", errors="replace").strip()
+                    if process.stderr is not None
+                    else ""
+                )
+                raise VoiceError(
+                    f"microphone capture failed: {detail.splitlines()[-1]}"
+                    if detail
+                    else "microphone capture stopped"
+                )
+            if speech_is_active():
+                if not wake_suspended:
+                    model.reset()
+                    baseline_levels.clear()
+                    wake_suspended = True
+                continue
+            if wake_suspended:
+                model.reset()
+                baseline_levels.clear()
+                wake_suspended = False
+            baseline_levels.append(frame_rms(frame))
+            samples = numpy.frombuffer(frame, dtype=numpy.int16)
+            predictions = model.predict(samples)
+            if predictions and max(float(score) for score in predictions.values()) >= config.wake_threshold:
+                display_voice_message(socket_name, window, "Jarvis heard — listening")
+                private_dir: Path | None = None
+                try:
+                    frames = command_after_wake(process, list(baseline_levels))
+                    private_dir, audio_path = write_audio_frames(frames)
+                    current_panes = ensure_slots(socket_name, window)
+                    title_hints = sorted(
+                        {
+                            alias
+                            for pane in current_panes
+                            for alias in pane_title_aliases(pane)
+                        }
+                    )
+                    transcript = transcribe_audio(audio_path, title_hints)
+                    route_transcript(
+                        socket_name,
+                        window,
+                        transcript,
+                        request_voice_reply=True,
+                    )
+                except VoiceError as error:
+                    display_voice_message(socket_name, window, f"Jarvis: {error}")
+                finally:
+                    if private_dir is not None:
+                        shutil.rmtree(private_dir, ignore_errors=True)
+                    model.reset()
+                    baseline_levels.clear()
+    finally:
+        stop_process(process)
+        for path in (wake_pid_path(), wake_state_path()):
+            try:
+                if path.exists() and path.lstat().st_uid == os.getuid():
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def stop_wake_listener() -> bool:
+    pid = read_wake_pid()
+    if pid is None or not wake_process_matches(pid):
+        clear_stale_wake_files()
+        return False
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and wake_process_matches(pid):
+        time.sleep(0.05)
+    if wake_process_matches(pid):
+        raise VoiceError("Jarvis listener did not stop")
+    clear_stale_wake_files()
+    return True
+
+
+def start_wake_listener(socket_name: str, window: str, if_enabled: bool = False) -> bool:
+    config = load_config()
+    if if_enabled and not config.wake_enabled:
+        return False
+    if not config.wake_enabled:
+        write_config(replace(config, wake_enabled=True))
+    python = venv_python()
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise VoiceError("voice runtime is missing; run 'grid4x3-voice setup'")
+
+    lock_path = runtime_root() / "wake-start.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        lock_path.chmod(0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if wake_running():
+            if wake_target_matches(socket_name, window):
+                return False
+            stop_wake_listener()
+        clear_stale_wake_files()
+        process = subprocess.Popen(
+            [str(python), str(Path(__file__).resolve()), "wake-daemon", socket_name, window],
+            env=server_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise VoiceError("Jarvis listener could not start; run voice doctor")
+            try:
+                state = json.loads(wake_state_path().read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                state = {}
+            if state.get("pid") == process.pid and state.get("status") == "ready":
+                return True
+            time.sleep(0.1)
+        process.terminate()
+        raise VoiceError("Jarvis listener did not become ready within 120 seconds")
+
+
+def toggle_wake_listener(socket_name: str, window: str) -> None:
+    config = load_config()
+    if wake_running():
+        stop_wake_listener()
+        write_config(replace(config, wake_enabled=False))
+        display_voice_message(socket_name, window, "Jarvis listener off")
+    else:
+        write_config(replace(config, wake_enabled=True))
+        display_voice_message(socket_name, window, "Jarvis listener starting…")
+        start_wake_listener(socket_name, window)
+        display_voice_message(socket_name, window, "Jarvis listener on")
+
+
 def server_environment() -> dict[str, str]:
     environment = os.environ.copy()
     library_paths: list[str] = []
@@ -734,20 +1285,217 @@ def start_server(config: VoiceConfig) -> None:
             raise VoiceError("voice model did not become ready within 90 seconds")
 
 
-def transcribe_audio(audio_path: Path) -> str:
+def request_speech(payload: dict[str, Any], timeout: float = 180.0) -> dict[str, Any]:
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    try:
+        client.connect(str(speech_socket_path()))
+        client.sendall(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            + b"\n"
+        )
+        raw = client.makefile("rb").readline(8_193)
+    finally:
+        client.close()
+    if not raw or len(raw) > 8_192:
+        raise VoiceError("speech server returned an invalid response")
+    response = json.loads(raw.decode("utf-8"))
+    if not isinstance(response, dict):
+        raise VoiceError("speech server returned an invalid response")
+    return response
+
+
+def speech_server_is_ready() -> bool:
+    try:
+        return request_speech({"action": "ping"}, timeout=1).get("ok") is True
+    except (OSError, ValueError, json.JSONDecodeError, VoiceError):
+        return False
+
+
+def read_speech_pid() -> int | None:
+    try:
+        value = int(speech_pid_path().read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    return value if value > 0 else None
+
+
+def speech_process_matches(pid: int) -> bool:
+    try:
+        arguments = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    expected = str(speech_server_path().resolve()).encode()
+    return expected in arguments and b"--serve" in arguments
+
+
+def speech_server_running() -> bool:
+    pid = read_speech_pid()
+    return pid is not None and speech_process_matches(pid)
+
+
+def clear_stale_speech_files() -> None:
+    if speech_server_running():
+        return
+    for path in (speech_socket_path(), speech_pid_path(), speech_active_path()):
+        try:
+            if path.exists() and path.lstat().st_uid == os.getuid():
+                if path == speech_socket_path() and socket_accepts_connections(path):
+                    continue
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def start_speech_server(config: VoiceConfig) -> None:
+    python = venv_python()
+    server = speech_server_path()
+    player = speech_player_path()
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise VoiceError("voice runtime is missing; run 'grid4x3-voice setup-tts'")
+    if not server.is_file():
+        raise VoiceError(f"speech server is missing: {server}")
+    if not player.is_file() or not os.access(player, os.X_OK):
+        raise VoiceError("local speech player is missing; reinstall grid4x3")
+    for suffix in (".onnx", ".onnx.json"):
+        if not (piper_model_dir() / f"{config.tts_voice}{suffix}").is_file():
+            raise VoiceError("Piper voice is missing; run 'grid4x3-voice setup-tts'")
+
+    lock_path = runtime_root() / "speech-start.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        lock_path.chmod(0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if speech_server_is_ready():
+            return
+        path = speech_socket_path()
+        if path.exists() or path.is_symlink():
+            if path.lstat().st_uid != os.getuid():
+                raise VoiceError("refusing to replace a speech socket owned by another user")
+            if not path.is_socket():
+                raise VoiceError("speech socket path exists and is not a Unix socket")
+            if socket_accepts_connections(path):
+                raise VoiceError("the existing speech server is not responding")
+            path.unlink()
+        clear_stale_speech_files()
+
+        with tempfile.TemporaryFile(
+            mode="w+t", encoding="utf-8", dir=runtime_root()
+        ) as errors:
+            process = subprocess.Popen(
+                [
+                    str(python),
+                    str(server),
+                    "--serve",
+                    "--socket",
+                    str(path),
+                    "--pid-file",
+                    str(speech_pid_path()),
+                    "--active-file",
+                    str(speech_active_path()),
+                    "--voice",
+                    config.tts_voice,
+                    "--model-dir",
+                    str(piper_model_dir()),
+                    "--player",
+                    str(player),
+                    "--idle-timeout",
+                    os.environ.get("GRID4X3_SPEECH_IDLE_TIMEOUT", "900"),
+                ],
+                env=server_environment(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if speech_server_is_ready():
+                    return
+                if process.poll() is not None:
+                    errors.seek(0)
+                    detail = errors.read().strip()
+                    raise VoiceError(
+                        detail.splitlines()[-1]
+                        if detail
+                        else f"speech server exited {process.returncode}"
+                    )
+                time.sleep(0.1)
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            raise VoiceError("Piper voice did not become ready within 60 seconds")
+
+
+def stop_speech_server() -> bool:
+    pid = read_speech_pid()
+    if pid is None or not speech_process_matches(pid):
+        clear_stale_speech_files()
+        return False
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and speech_process_matches(pid):
+        time.sleep(0.05)
+    if speech_process_matches(pid):
+        raise VoiceError("Piper speech server did not stop")
+    clear_stale_speech_files()
+    return True
+
+
+def sanitize_speech_text(raw_text: str) -> str:
+    if any(not character.isprintable() and not character.isspace() for character in raw_text):
+        raise VoiceError("speech text contains unsupported control characters")
+    text = " ".join(raw_text.split())
+    if not text:
+        raise VoiceError("speech text is empty")
+    if len(text) > MAX_SPEECH_CHARACTERS:
+        raise VoiceError(
+            f"speech text exceeds the {MAX_SPEECH_CHARACTERS}-character limit"
+        )
+    if any(pattern.search(text) for pattern in UNSAFE_SPEECH_PATTERNS):
+        raise VoiceError("speech text contains a URL, path, code, or possible secret")
+    return text
+
+
+def say_from_stdin() -> None:
+    raw_text = sys.stdin.read(MAX_SPEECH_CHARACTERS + 2)
+    if len(raw_text) > MAX_SPEECH_CHARACTERS + 1:
+        raise VoiceError(
+            f"speech text exceeds the {MAX_SPEECH_CHARACTERS}-character limit"
+        )
+    text = sanitize_speech_text(raw_text)
+    config = load_config()
+    start_speech_server(config)
+    try:
+        response = request_speech({"action": "speak", "text": text})
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise VoiceError(f"speech server request failed: {error}") from error
+    if response.get("ok") is not True:
+        raise VoiceError(str(response.get("error") or "speech synthesis failed"))
+    print("Voice reply played")
+
+
+def transcribe_audio(audio_path: Path, title_hints: list[str] | None = None) -> str:
     override = os.environ.get("GRID4X3_VOICE_TEST_TRANSCRIPT")
     if override is not None:
         return override
     config = load_config()
     print(f"Transcribing locally with {config.model}…", flush=True)
     start_server(config)
+    initial_prompt = config.initial_prompt
+    if title_hints:
+        compact_hints = ", ".join(title_hints)[:500]
+        initial_prompt = f"{initial_prompt} Terminal titles: {compact_hints}."
     try:
         response = request_server(
             {
                 "action": "transcribe",
                 "audio_path": str(audio_path),
                 "language": config.language,
-                "initial_prompt": config.initial_prompt,
+                "initial_prompt": initial_prompt,
             }
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
@@ -776,7 +1524,59 @@ def choose_device(requested: str) -> str:
     return "cpu"
 
 
+def install_piper_voice(voice_name: str) -> None:
+    if not SAFE_VOICE_NAME_PATTERN.fullmatch(voice_name):
+        raise VoiceError("Piper voice name may contain only letters, numbers, _ and -")
+    python = venv_python()
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise VoiceError("voice runtime is missing; run 'grid4x3-voice setup' first")
+    uv = shutil.which("uv")
+    package = f"piper-tts=={PIPER_VERSION}"
+    if uv:
+        install_command = [uv, "pip", "install", "--python", str(python), package]
+    else:
+        install_command = [str(python), "-m", "pip", "install", package]
+    print(f"Installing the optional local Piper {PIPER_VERSION} runtime…", flush=True)
+    subprocess.run(install_command, check=True)
+    target_dir = piper_model_dir()
+    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target_dir.chmod(0o700)
+    print(f"Downloading the local Piper voice {voice_name}…", flush=True)
+    subprocess.run(
+        [
+            str(python),
+            "-m",
+            "piper.download_voices",
+            "--data-dir",
+            str(target_dir),
+            voice_name,
+        ],
+        check=True,
+        env=server_environment(),
+    )
+    for suffix in (".onnx", ".onnx.json"):
+        path = target_dir / f"{voice_name}{suffix}"
+        if not path.is_file():
+            raise VoiceError(f"Piper download omitted {path.name}")
+        path.chmod(0o600)
+
+
+def setup_tts(arguments: argparse.Namespace) -> None:
+    config = load_config()
+    install_piper_voice(arguments.tts_voice)
+    write_config(replace(config, tts_voice=arguments.tts_voice))
+    stop_speech_server()
+    print(
+        "Piper voice setup complete. Pipe a short sentence to 'grid4x3-voice say'.",
+        flush=True,
+    )
+
+
 def setup_voice(arguments: argparse.Namespace) -> None:
+    if not 0 < arguments.wake_threshold <= 1:
+        raise VoiceError("wake-word threshold must be between 0 and 1")
+    if not 0 <= arguments.wake_vad_threshold <= 1:
+        raise VoiceError("wake-word VAD threshold must be between 0 and 1")
     device = choose_device(arguments.device)
     model = arguments.model or ("large-v3" if device == "cuda" else "small.en")
     compute_type = arguments.compute_type or (
@@ -796,7 +1596,14 @@ def setup_voice(arguments: argparse.Namespace) -> None:
             command = [sys.executable, "-m", "venv", str(root / "venv")]
         subprocess.run(command, check=True)
 
-    packages = ["faster-whisper==1.2.1"]
+    packages = [
+        "faster-whisper==1.2.1",
+        "onnxruntime>=1.10,<2",
+        "requests>=2,<3",
+        "scikit-learn>=1,<2",
+        "scipy>=1.3,<2",
+        "tqdm>=4,<5",
+    ]
     if device == "cuda":
         packages.extend(
             ["nvidia-cublas-cu12>=12,<13", "nvidia-cudnn-cu12>=9,<10"]
@@ -806,6 +1613,26 @@ def setup_voice(arguments: argparse.Namespace) -> None:
     else:
         install_command = [str(python), "-m", "pip", "install", *packages]
     subprocess.run(install_command, check=True)
+    if uv:
+        wake_install_command = [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            "--no-deps",
+            "openwakeword==0.6.0",
+        ]
+    else:
+        wake_install_command = [
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "--no-deps",
+            "openwakeword==0.6.0",
+        ]
+    subprocess.run(wake_install_command, check=True)
 
     config = VoiceConfig(
         model=model,
@@ -813,6 +1640,11 @@ def setup_voice(arguments: argparse.Namespace) -> None:
         compute_type=compute_type,
         language=arguments.language,
         initial_prompt=arguments.initial_prompt,
+        wake_enabled=True,
+        wake_word="hey_jarvis",
+        wake_threshold=arguments.wake_threshold,
+        wake_vad_threshold=arguments.wake_vad_threshold,
+        tts_voice=arguments.tts_voice,
     )
     print(
         f"Downloading and validating the local {model} model; this can take several minutes…",
@@ -835,9 +1667,21 @@ def setup_voice(arguments: argparse.Namespace) -> None:
         check=True,
         env=server_environment(),
     )
+    print("Downloading the local Hey Jarvis wake-word model…", flush=True)
+    subprocess.run(
+        [
+            str(python),
+            "-c",
+            "from openwakeword.utils import download_models; "
+            "download_models(model_names=['hey_jarvis'])",
+        ],
+        check=True,
+        env=server_environment(),
+    )
+    install_piper_voice(arguments.tts_voice)
     write_config(config)
     print(
-        "Voice setup complete. Run 'grid4x3-voice doctor', then use Prefix + V.",
+        "Voice setup complete. Run 'grid4x3-voice doctor'. Prefix + V toggles Jarvis.",
         flush=True,
     )
 
@@ -856,9 +1700,30 @@ def doctor() -> int:
         audio_ready = audio_check.returncode == 0
     print(f"FFmpeg PulseAudio input: {'ready' if audio_ready else 'missing'}")
     failures += int(not audio_ready)
+    playback_ready = False
+    playback_name = "unavailable"
+    player = speech_player_path()
+    if player.is_file() and os.access(player, os.X_OK):
+        device_check = subprocess.run(
+            [str(player), "--doctor"],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        playback_ready = device_check.returncode == 0
+        if playback_ready and device_check.stdout.strip():
+            playback_name = device_check.stdout.strip().splitlines()[-1]
+    print(
+        f"Voice reply output: "
+        f"{playback_name if playback_ready else 'missing'}"
+    )
+    failures += int(not playback_ready)
 
     python = venv_python()
     runtime_ready = False
+    wake_runtime_ready = False
+    piper_runtime_ready = False
     if python.is_file() and os.access(python, os.X_OK):
         import_check = subprocess.run(
             [str(python), "-c", "import faster_whisper"],
@@ -868,8 +1733,40 @@ def doctor() -> int:
             stderr=subprocess.DEVNULL,
         )
         runtime_ready = import_check.returncode == 0
+        wake_import_check = subprocess.run(
+            [
+                str(python),
+                "-c",
+                "import openwakeword; from pathlib import Path; "
+                "assert any('hey_jarvis' in p and p.endswith('.onnx') and Path(p).is_file() "
+                "for p in openwakeword.get_pretrained_model_paths('onnx'))",
+            ],
+            check=False,
+            env=server_environment(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        wake_runtime_ready = wake_import_check.returncode == 0
+        piper_import_check = subprocess.run(
+            [str(python), "-c", "from piper import PiperVoice"],
+            check=False,
+            env=server_environment(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        piper_runtime_ready = piper_import_check.returncode == 0
     print(f"Voice runtime: {'ready' if runtime_ready else 'not configured'}")
     failures += int(not runtime_ready)
+    print(
+        f"Hey Jarvis runtime: "
+        f"{'ready' if wake_runtime_ready else 'not configured'}"
+    )
+    failures += int(not wake_runtime_ready)
+    print(
+        f"Piper runtime: "
+        f"{'ready' if piper_runtime_ready else 'not configured'}"
+    )
+    failures += int(not piper_runtime_ready)
 
     try:
         config = load_config()
@@ -884,8 +1781,22 @@ def doctor() -> int:
         models_ready = model_dir().is_dir() and any(model_dir().iterdir())
         print(f"Model files: {'ready' if models_ready else 'missing'}")
         failures += int(not models_ready)
+        piper_files_ready = all(
+            (piper_model_dir() / f"{config.tts_voice}{suffix}").is_file()
+            for suffix in (".onnx", ".onnx.json")
+        )
+        print(
+            f"Piper voice ({config.tts_voice}): "
+            f"{'ready' if piper_files_ready else 'missing'}"
+        )
+        failures += int(not piper_files_ready)
 
     print(f"Warm server: {'ready' if server_is_ready() else 'stopped (starts on demand)'}")
+    print(f"Jarvis listener: {'running' if wake_running() else 'stopped'}")
+    print(
+        f"Piper broker: "
+        f"{'ready' if speech_server_is_ready() else 'stopped (starts on demand)'}"
+    )
     return 1 if failures else 0
 
 
@@ -897,21 +1808,21 @@ def listen(socket_name: str, window: str) -> None:
             transcript = os.environ["GRID4X3_VOICE_TEST_TRANSCRIPT"]
         else:
             load_config()
-            manual_stop = sys.stdin.isatty()
-            if manual_stop:
-                print(
-                    "Recording… speak now, then press Enter. Ctrl+C cancels.",
-                    flush=True,
-                )
-            else:
-                print(
-                    "Listening… start speaking when this appears. Ctrl+C cancels.",
-                    flush=True,
-                )
-            private_dir, audio_path = capture_audio(manual_stop=manual_stop)
-            transcript = transcribe_audio(audio_path)
+            print("Listening… speak a short command. Ctrl+C cancels.", flush=True)
+            private_dir, audio_path = capture_audio()
+            current_panes = ensure_slots(socket_name, window)
+            title_hints = sorted(
+                {
+                    alias
+                    for pane in current_panes
+                    for alias in pane_title_aliases(pane)
+                }
+            )
+            transcript = transcribe_audio(audio_path, title_hints)
         print(f"Heard: {transcript}", flush=True)
-        receipt = route_transcript(socket_name, window, transcript)
+        receipt = route_transcript(
+            socket_name, window, transcript, request_voice_reply=True
+        )
         print(receipt, flush=True)
         time.sleep(float(os.environ.get("GRID4X3_VOICE_RECEIPT_SECONDS", "1.2")))
     finally:
@@ -923,15 +1834,8 @@ def check_microphone() -> None:
     load_config()
     private_dir: Path | None = None
     try:
-        manual_stop = sys.stdin.isatty()
-        if manual_stop:
-            print(
-                "Recording… say a test phrase, then press Enter. Ctrl+C cancels.",
-                flush=True,
-            )
-        else:
-            print("Listening… say a short test phrase. Ctrl+C cancels.", flush=True)
-        private_dir, audio_path = capture_audio(manual_stop=manual_stop)
+        print("Listening… say a short test phrase. Ctrl+C cancels.", flush=True)
+        private_dir, audio_path = capture_audio()
         transcript = transcribe_audio(audio_path)
         print(f"Local transcript: {transcript}")
     finally:
@@ -950,10 +1854,18 @@ def parse_arguments() -> argparse.Namespace:
     setup_parser.add_argument("--model")
     setup_parser.add_argument("--compute-type")
     setup_parser.add_argument("--language", default="en")
+    setup_parser.add_argument("--wake-threshold", type=float, default=0.5)
+    setup_parser.add_argument("--wake-vad-threshold", type=float, default=0.35)
+    setup_parser.add_argument("--tts-voice", default=DEFAULT_TTS_VOICE)
     setup_parser.add_argument(
         "--initial-prompt",
         default="Terminal one through terminal twelve. grid4x3, tmux, Codex, Claude.",
     )
+
+    setup_tts_parser = subparsers.add_parser(
+        "setup-tts", help="add or replace the optional local Piper voice"
+    )
+    setup_tts_parser.add_argument("--tts-voice", default=DEFAULT_TTS_VOICE)
 
     subparsers.add_parser("doctor", help="check local voice prerequisites")
     subparsers.add_parser("check-mic", help="transcribe once without routing")
@@ -968,11 +1880,37 @@ def parse_arguments() -> argparse.Namespace:
     route_parser = subparsers.add_parser("route", help="route an existing transcript")
     route_parser.add_argument("socket")
     route_parser.add_argument("window")
+    route_parser.add_argument("--voice-reply", action="store_true")
     route_parser.add_argument("transcript")
 
     listen_parser = subparsers.add_parser("listen", help="capture, transcribe, and route")
     listen_parser.add_argument("socket")
     listen_parser.add_argument("window")
+
+    wake_start_parser = subparsers.add_parser(
+        "wake-start", help="start the background Jarvis listener"
+    )
+    wake_start_parser.add_argument("--if-enabled", action="store_true")
+    wake_start_parser.add_argument("socket")
+    wake_start_parser.add_argument("window")
+
+    wake_toggle_parser = subparsers.add_parser(
+        "wake-toggle", help="toggle the background Jarvis listener"
+    )
+    wake_toggle_parser.add_argument("socket")
+    wake_toggle_parser.add_argument("window")
+
+    wake_daemon_parser = subparsers.add_parser("wake-daemon", help=argparse.SUPPRESS)
+    wake_daemon_parser.add_argument("socket")
+    wake_daemon_parser.add_argument("window")
+
+    subparsers.add_parser("wake-stop", help="stop the background Jarvis listener")
+    subparsers.add_parser("wake-status", help="show Jarvis listener status")
+    subparsers.add_parser(
+        "say", help="speak a short safe reply read from standard input"
+    )
+    subparsers.add_parser("speech-stop", help="stop the current Piper reply")
+    subparsers.add_parser("speech-status", help="show Piper broker status")
     return parser.parse_args()
 
 
@@ -988,14 +1926,25 @@ def main() -> None:
     try:
         if arguments.action == "setup":
             setup_voice(arguments)
+        elif arguments.action == "setup-tts":
+            setup_tts(arguments)
         elif arguments.action == "doctor":
             raise SystemExit(doctor())
         elif arguments.action == "check-mic":
             check_microphone()
+        elif arguments.action == "say":
+            say_from_stdin()
         elif arguments.action == "parse":
-            slot, prompt = parse_route(arguments.transcript)
-            print(f"{slot}\t{prompt}")
-        elif arguments.action in {"ensure-slots", "route", "listen"}:
+            destination, prompt = parse_route(arguments.transcript)
+            print(f"{destination}\t{prompt}")
+        elif arguments.action in {
+            "ensure-slots",
+            "route",
+            "listen",
+            "wake-start",
+            "wake-toggle",
+            "wake-daemon",
+        }:
             validate_tmux_targets(arguments.socket, arguments.window)
             if arguments.action == "ensure-slots":
                 panes = ensure_slots(arguments.socket, arguments.window)
@@ -1003,16 +1952,48 @@ def main() -> None:
             elif arguments.action == "route":
                 print(
                     route_transcript(
-                        arguments.socket, arguments.window, arguments.transcript
+                        arguments.socket,
+                        arguments.window,
+                        arguments.transcript,
+                        request_voice_reply=arguments.voice_reply,
                     )
                 )
-            else:
+            elif arguments.action == "listen":
                 listen(arguments.socket, arguments.window)
+            elif arguments.action == "wake-start":
+                started = start_wake_listener(
+                    arguments.socket, arguments.window, arguments.if_enabled
+                )
+                print("Jarvis listener started" if started else "Jarvis listener unchanged")
+            elif arguments.action == "wake-toggle":
+                toggle_wake_listener(arguments.socket, arguments.window)
+            else:
+                wake_daemon(arguments.socket, arguments.window)
+        elif arguments.action == "wake-stop":
+            stopped = stop_wake_listener()
+            config = load_config()
+            if config.wake_enabled:
+                write_config(replace(config, wake_enabled=False))
+            print("Jarvis listener stopped" if stopped else "Jarvis listener was not running")
+        elif arguments.action == "wake-status":
+            print("Jarvis listener is running" if wake_running() else "Jarvis listener is stopped")
+        elif arguments.action == "speech-stop":
+            stopped = stop_speech_server()
+            print("Piper reply stopped" if stopped else "Piper broker was not running")
+        elif arguments.action == "speech-status":
+            if speech_is_active():
+                print("Piper is speaking")
+            elif speech_server_running():
+                print("Piper broker is ready")
+            else:
+                print("Piper broker is stopped")
     except VoiceError as error:
         if getattr(arguments, "action", "") == "listen":
             print(f"grid4x3-voice: {error}", file=sys.stderr, flush=True)
             time.sleep(float(os.environ.get("GRID4X3_VOICE_ERROR_SECONDS", "4")))
             raise SystemExit(1) from error
+        if getattr(arguments, "action", "") in {"wake-start", "wake-toggle"}:
+            display_voice_message(arguments.socket, arguments.window, f"Jarvis: {error}")
         fail(str(error))
     except subprocess.CalledProcessError as error:
         fail(f"setup command exited {error.returncode}: {' '.join(error.cmd)}")

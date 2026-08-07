@@ -18,6 +18,8 @@ for command in \
     grid4x3-menu \
     grid4x3-project-border \
     grid4x3-project-menu \
+    grid4x3-speech-player \
+    grid4x3-speech-server \
     grid4x3-voice \
     grid4x3-voice-server \
     tmux-completion-notify \
@@ -32,6 +34,9 @@ done
 cmp "$repo_dir/bin/grid4x3-audio.ps1" \
     "$test_home/.local/bin/grid4x3-audio.ps1"
 [[ ! -x "$test_home/.local/bin/grid4x3-audio.ps1" ]]
+cmp "$repo_dir/bin/grid4x3-speech-player.ps1" \
+    "$test_home/.local/bin/grid4x3-speech-player.ps1"
+[[ ! -x "$test_home/.local/bin/grid4x3-speech-player.ps1" ]]
 
 cmp \
     "$repo_dir/shell/grid4x3-notify.bash" \

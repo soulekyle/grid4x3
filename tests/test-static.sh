@@ -23,6 +23,8 @@ shellcheck \
 python3 - \
     "$repo_dir/bin/tmux-pane-label" \
     "$repo_dir/bin/grid4x3-audio" \
+    "$repo_dir/bin/grid4x3-speech-player" \
+    "$repo_dir/bin/grid4x3-speech-server" \
     "$repo_dir/bin/grid4x3-voice" \
     "$repo_dir/bin/grid4x3-voice-server" <<'PY'
 import ast
@@ -74,20 +76,20 @@ tmux -L "grid4x3-config-$$" list-keys -T prefix A |
 tmux -L "grid4x3-config-$$" list-keys -T prefix S |
     grep -Fq 'grid4x3-agents toggle-sidebar'
 voice_binding="$(tmux -L "grid4x3-config-$$" list-keys -T prefix V)"
-grep -Fq "$HOME/.local/bin/grid4x3-voice" <<<"$voice_binding"
-grep -Fq 'listen' <<<"$voice_binding"
-grep -Fq -- "\$(tmux display-message -p '#{socket_path}')" \
-    <<<"$voice_binding"
-grep -Fq -- "\$(tmux display-message -p '#{window_id}')" \
-    <<<"$voice_binding"
-if grep -Fq -- '-c "#{client_tty}"' <<<"$voice_binding"; then
-    echo "FAIL static: voice popup retained an unexpanded client target" >&2
+grep -Fq 'grid4x3-voice wake-toggle' <<<"$voice_binding"
+grep -Fq '#{socket_path}' <<<"$voice_binding"
+grep -Fq '#{window_id}' <<<"$voice_binding"
+grep -Fq 'run-shell -b' <<<"$voice_binding"
+if grep -Fq 'display-popup' <<<"$voice_binding"; then
+    echo "FAIL static: Jarvis binding opens a popup" >&2
     exit 1
 fi
 if grep -Eq "\\\$HOME|#\\{HOME\\}|~/" <<<"$voice_binding"; then
-    echo "FAIL static: voice popup retained an unresolved home path" >&2
+    echo "FAIL static: Jarvis binding retained an unresolved home path" >&2
     exit 1
 fi
+tmux -L "grid4x3-config-$$" list-keys -T prefix X |
+    grep -Fq 'grid4x3-voice speech-stop'
 audio_binding="$(tmux -L "grid4x3-config-$$" list-keys -T prefix M)"
 grep -Fq "$HOME/.local/bin/grid4x3-audio menu" <<<"$audio_binding"
 if grep -Fq -- '-c "#{client_tty}"' <<<"$audio_binding"; then

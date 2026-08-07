@@ -32,7 +32,7 @@ duplicate.
 - Done/failed completion markers with a pane inbox
 - A discoverable shortcut menu
 - On-demand agent overview and reversible left status sidebar
-- Optional local push-to-talk routing to terminals 1 through 12
+- Optional local Jarvis routing and Piper replies by terminal number or title
 - Optional tmux-resurrect and tmux-continuum integration
 - Isolated install, layout, label, agent, voice, static-analysis, and privacy checks
 
@@ -48,11 +48,14 @@ telemetry.
 - Perl 5 and `flock` (normally provided by Perl and util-linux on Linux)
 
 The optional voice feature additionally requires FFmpeg with PulseAudio input.
+Voice replies use built-in Windows PowerShell under WSL, or `paplay`,
+`pw-play`, `aplay`, or `ffplay` on native Linux.
 The optional audio-device menu requires WSL and built-in Windows PowerShell.
 Its explicit setup command installs
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) into an isolated
-local environment and downloads an open Whisper model. The normal installer
-does neither.
+local environment, installs [Piper](https://github.com/OHF-Voice/piper1-gpl),
+and downloads the selected Whisper and Piper models. The normal installer does
+none of these.
 
 ## Install
 
@@ -106,7 +109,8 @@ After sourcing `grid4x3.conf`, use the normal tmux prefix followed by:
 | `U` | Clear every completion marker |
 | `A` | Open the metadata-only agent overview |
 | `S` | Toggle the left agent-status sidebar |
-| `V` | Listen once and route speech to a numbered terminal |
+| `V` | Toggle the popup-free Jarvis listener |
+| `X` | Stop the current Piper voice reply |
 | `M` | Choose the Windows microphone or speaker output |
 | Arrow keys | Move between panes |
 | `o` | Move to the next pane |
@@ -151,13 +155,19 @@ with an explanatory message.
 
 ## Optional local voice routing
 
-Voice routing is push-to-talk, local, and off by default. Install its isolated
-runtime and model explicitly:
+Voice routing is local and off until its isolated runtime and models are
+installed explicitly:
 
 ```bash
 grid4x3-voice setup --device auto
 grid4x3-voice doctor
 ```
+
+Setup also installs Piper in the same private runtime and downloads the
+`en_US-norman-medium` reply voice. Existing Jarvis installations can add only
+the reply layer with `grid4x3-voice setup-tts`. Override the Piper voice during
+either setup with `--tts-voice`; review that voice's model card before using a
+different model.
 
 On a CUDA-capable machine, automatic setup selects the accurate `large-v3`
 model with float16 inference. CPU-only setup selects `small.en` with int8
@@ -165,38 +175,75 @@ inference. Override either choice with `--device`, `--model`, or
 `--compute-type`. Model downloads can be several gigabytes; setup displays the
 operation before it begins.
 
-After setup, press `Prefix` + `V`, say a strict destination followed by the
-prompt, then press `Enter` to transcribe and route it:
+Setup enables a background listener the next time grid4x3 starts. `Prefix` +
+`V` toggles it off or on without opening a popup. Say `Hey Jarvis`, pause
+briefly, then give a terminal number or exact terminal title followed by the
+prompt. Silence ends the command automatically; no keyboard input is needed:
 
 ```text
 terminal eleven, review the authentication change and run the tests
+terminal release review, summarize the current diff
 ```
 
 The twelve terminal numbers are assigned in visual reading order and stored as
 hidden pane metadata, so voice routing remains stable without adding `T1`
 through `T12` labels to the pane borders. The assignment is included in
 optional Resurrect checkpoints. A temporary agent sidebar is excluded from
-numbering.
+numbering. Title routing accepts an exact pane label, an exact tmux title, or
+the exact suffix after a `|` separator. For example, `builder | release review`
+can be addressed as `terminal release review`. Duplicate titles are rejected
+as ambiguous rather than guessed.
 
-The router accepts only `terminal` or `pane`, a number from one through twelve,
-and a nonempty prompt. It refuses ambiguous or out-of-range destinations. Text
-is delivered through a tmux buffer so punctuation and shell metacharacters are
-literal. Recognized agent programs (`codex`, `claude`, `gemini`, `aider`, and
-`opencode`) receive Enter automatically. Every other program receives the
-paste without Enter, leaving shell commands inert for review.
+The router accepts only `terminal` or `pane`, a number from one through twelve
+or an exact title, and a nonempty prompt. It refuses unknown, ambiguous, and
+out-of-range destinations. Text is delivered through a tmux buffer so
+punctuation and shell metacharacters are literal. Recognized agent programs
+(`codex`, `claude`, `gemini`, `aider`, and `opencode`) receive Enter
+automatically. Every other program receives the paste without Enter, leaving
+dictated shell commands inert for review.
 
-The interactive popup opens the microphone only after the shortcut and keeps
-recording until `Enter` is pressed, so keyboard or room noise cannot close it
-early. `Ctrl+C` cancels, and the 45-second safety limit still applies. The
-automatic sustained-speech detector remains available for non-interactive use.
-A local Unix-socket process keeps the model warm for 15 minutes, then exits.
-Audio uses a private temporary file that is deleted after transcription; audio
-and transcripts are not logged or sent over the network. Test capture without
-routing with:
+A spoken request to a recognized agent includes a one-time instruction to send
+one short completion summary to `grid4x3-voice say`. The agent writes that
+summary to standard input; `grid4x3-voice` does not accept speech text as a
+command argument, save it to a transcript, or recover it by scraping terminal
+history. The local Piper broker loads on demand and exits after its idle
+timeout. Under WSL, Windows' built-in synchronous WAV player follows the
+speaker chosen with `Prefix` + `M`.
+
+Voice replies are limited to 600 characters and reject URLs, paths, inline
+code, and common secret-like values. They are for short, non-sensitive final
+summaries—not arbitrary pane output, progress chatter, questions, or failed and
+blocked work. During playback the wake detector keeps draining the microphone
+but pauses prediction, then waits through the speaker tail before listening
+again. This prevents Piper from waking Jarvis on the same machine. Press
+`Prefix` + `X` to stop the current reply. A manual local test is:
+
+```bash
+printf '%s\n' 'Grid four by three voice replies are ready.' | grid4x3-voice say
+```
+
+The listener uses openWakeWord's included `hey_jarvis` model. Saying only
+`Jarvis` can work, but `Hey Jarvis` is the more reliable trigger for the stock
+model. Whisper starts on the first command, stays warm for its idle timeout,
+then releases its model memory while the lightweight wake listener continues.
+Audio uses a private temporary file that is deleted after transcription;
+audio and transcripts are not logged or sent over the network. Test capture
+without routing with:
 
 ```bash
 grid4x3-voice check-mic
 ```
+
+`grid4x3-voice wake-status` reports whether the listener is running, and
+`grid4x3-voice wake-stop` disables it. `grid4x3-voice speech-status` reports
+whether Piper is ready or speaking; `speech-stop` stops playback and releases
+the broker. openWakeWord's code is Apache-2.0, while
+its included pretrained models—including Hey Jarvis—are CC BY-NC-SA 4.0 and
+intended for noncommercial use. grid4x3 downloads the model during setup and
+does not redistribute it. Piper is installed as a separate GPL-3.0-or-later
+runtime dependency. The default Norman voice was trained from scratch on
+public-domain LibriVox recordings; its model and model card are downloaded at
+setup time and are not redistributed by grid4x3.
 
 ## Completion markers
 
