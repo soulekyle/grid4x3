@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Run NVIDIA PersonaPlex with an enforced loopback-only network bind."""
+
+from __future__ import annotations
+
+import os
+import runpy
+import sys
+from typing import Any, NoReturn
+
+
+def fail(message: str) -> NoReturn:
+    print(f"grid4x3-personaplex-server: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def reserve_command_gpu_memory() -> None:
+    if "--cpu-offload" not in sys.argv:
+        return
+    try:
+        reserve_mib = int(
+            os.environ.get("GRID4X3_PERSONAPLEX_GPU_RESERVE_MIB", "4096")
+        )
+    except ValueError:
+        fail("PersonaPlex GPU reserve must be an integer number of MiB")
+    if not 1024 <= reserve_mib <= 16384:
+        fail("PersonaPlex GPU reserve must be between 1024 and 16384 MiB")
+    try:
+        import accelerate
+        import torch
+    except ImportError:
+        fail("PersonaPlex CPU offload requires accelerate and torch")
+    if not torch.cuda.is_available():
+        fail("PersonaPlex conversational mode requires CUDA")
+
+    original_infer = accelerate.infer_auto_device_map
+    reserve_bytes = reserve_mib * 1024 * 1024
+    free_gpu_bytes, _ = torch.cuda.mem_get_info()
+    available_cpu_bytes = (
+        os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    )
+    maximum_memory = {
+        0: max(1024 * 1024 * 1024, free_gpu_bytes - reserve_bytes),
+        "cpu": max(4 * 1024 * 1024 * 1024, available_cpu_bytes - 4 * 1024 * 1024 * 1024),
+    }
+
+    def infer_with_reserve(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("max_memory") is None:
+            kwargs["max_memory"] = maximum_memory
+        return original_infer(*args, **kwargs)
+
+    accelerate.infer_auto_device_map = infer_with_reserve
+
+
+def main() -> None:
+    if "--gradio-tunnel" in sys.argv or "--gradio-tunnel-token" in sys.argv:
+        fail("public PersonaPlex tunnels are disabled by Grid4x3")
+    try:
+        from aiohttp import web
+    except ImportError:
+        fail("PersonaPlex runtime is incomplete; rerun conversation setup")
+
+    reserve_command_gpu_memory()
+    original_run_app = web.run_app
+
+    def run_loopback(app: Any, *args: Any, **kwargs: Any) -> None:
+        kwargs["host"] = "127.0.0.1"
+        original_run_app(app, *args, **kwargs)
+
+    web.run_app = run_loopback
+    runpy.run_module("moshi.server", run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()

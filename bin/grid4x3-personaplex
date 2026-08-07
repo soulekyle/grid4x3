@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""Download pinned PersonaPlex assets or run one private local conversation."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import sys
+import tarfile
+import tempfile
+import time
+import wave
+from array import array
+from collections import deque
+from pathlib import Path
+from typing import NoReturn
+from urllib.parse import urlencode
+
+SAMPLE_RATE = 24_000
+COMMAND_SAMPLE_RATE = 16_000
+FRAME_MILLISECONDS = 20
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MILLISECONDS // 1000
+FRAME_BYTES = FRAME_SAMPLES * 2
+MODEL_FILES = (
+    "config.json",
+    "model.safetensors",
+    "tokenizer-e351c8d8-checkpoint125.safetensors",
+    "tokenizer_spm_32k_3.model",
+    "voices.tgz",
+)
+SAFE_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SAFE_REVISION_PATTERN = re.compile(r"^[a-f0-9]{40}$")
+SAFE_VOICE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+\.pt$")
+PERSONA_PROMPT = (
+    "You are Jarvis, a concise conversational companion for a local twelve-terminal "
+    "workspace. Speak naturally and briefly, listen through interruptions, and never "
+    "repeat secrets, code, URLs, file paths, credentials, or terminal output. A separate "
+    "deterministic controller handles computer requests, so you may acknowledge a request "
+    "but must never claim that an action succeeded. Supported requests include addressing "
+    "an agent by terminal number or exact title, enlarging or focusing a terminal, returning "
+    "to grid view, and changing or clearing a terminal title. If a request is risky or "
+    "unsupported, say that it was not performed."
+)
+
+
+class PersonaPlexError(RuntimeError):
+    """An actionable PersonaPlex bridge failure."""
+
+
+def fail(message: str) -> NoReturn:
+    print(f"grid4x3-personaplex: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def private_directory(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        details = path.lstat()
+        if path.is_symlink() or not path.is_dir() or details.st_uid != os.getuid():
+            raise PersonaPlexError(f"refusing unsafe private directory: {path}")
+        path.chmod(0o700)
+    else:
+        path.mkdir(mode=0o700, parents=True)
+
+
+def validate_download_arguments(arguments: argparse.Namespace) -> None:
+    if not SAFE_REPO_PATTERN.fullmatch(arguments.repo):
+        raise PersonaPlexError("model repository must be an owner/name identifier")
+    if not SAFE_REVISION_PATTERN.fullmatch(arguments.revision):
+        raise PersonaPlexError("model revision must be a full lowercase commit SHA")
+    if not SAFE_VOICE_PATTERN.fullmatch(arguments.voice):
+        raise PersonaPlexError("PersonaPlex voice must be a simple .pt filename")
+
+
+def safe_extract_voices(archive: Path, destination: Path, voice: str) -> None:
+    if destination.is_dir() and (destination / voice).is_file():
+        return
+    private_directory(destination.parent)
+    staging = Path(tempfile.mkdtemp(prefix="voices-", dir=destination.parent))
+    staging.chmod(0o700)
+    try:
+        with tarfile.open(archive, "r:gz") as bundle:
+            members = bundle.getmembers()
+            for member in members:
+                relative = Path(member.name)
+                if (
+                    relative.is_absolute()
+                    or ".." in relative.parts
+                    or member.issym()
+                    or member.islnk()
+                    or not relative.parts
+                    or relative.parts[0] != "voices"
+                ):
+                    raise PersonaPlexError("PersonaPlex voice archive is unsafe")
+            bundle.extractall(staging, members=members, filter="data")
+        extracted = staging / "voices"
+        if not (extracted / voice).is_file():
+            raise PersonaPlexError(f"PersonaPlex archive does not contain {voice}")
+        if destination.exists():
+            raise PersonaPlexError("PersonaPlex voice destination already exists")
+        extracted.replace(destination)
+        destination.chmod(0o700)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def download(arguments: argparse.Namespace) -> None:
+    validate_download_arguments(arguments)
+    try:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils import GatedRepoError, HfHubHTTPError
+    except ImportError as error:
+        raise PersonaPlexError("huggingface-hub is missing from the PersonaPlex runtime") from error
+
+    root = Path(arguments.artifact_root)
+    manifest_path = Path(arguments.manifest)
+    private_directory(root)
+    private_directory(manifest_path.parent)
+    resolved: dict[str, str] = {}
+    try:
+        for filename in MODEL_FILES:
+            path = Path(
+                hf_hub_download(
+                    repo_id=arguments.repo,
+                    filename=filename,
+                    revision=arguments.revision,
+                )
+            )
+            path.resolve(strict=True)
+            resolved[filename] = str(path)
+        # NVIDIA's server performs one unversioned config lookup even when all
+        # executable model inputs are explicit. Populate that cache ref only if
+        # it still resolves to the reviewed revision.
+        current_config = Path(
+            hf_hub_download(repo_id=arguments.repo, filename="config.json")
+        ).resolve(strict=True)
+        if current_config != Path(resolved["config.json"]).resolve(strict=True):
+            raise PersonaPlexError(
+                "the model repository moved beyond Grid4x3's reviewed revision"
+            )
+    except GatedRepoError as error:
+        raise PersonaPlexError(
+            "PersonaPlex access is gated; accept NVIDIA's model terms on Hugging Face "
+            "and authenticate with 'hf auth login'"
+        ) from error
+    except HfHubHTTPError as error:
+        raise PersonaPlexError(
+            "PersonaPlex download was denied; verify Hugging Face access without exposing a token"
+        ) from error
+
+    revision_root = root / arguments.revision
+    private_directory(revision_root)
+    voices = revision_root / "voices"
+    safe_extract_voices(Path(resolved["voices.tgz"]), voices, arguments.voice)
+    manifest = {
+        "repo": arguments.repo,
+        "revision": arguments.revision,
+        "voice": arguments.voice,
+        "config": resolved["config.json"],
+        "model": resolved["model.safetensors"],
+        "mimi": resolved["tokenizer-e351c8d8-checkpoint125.safetensors"],
+        "tokenizer": resolved["tokenizer_spm_32k_3.model"],
+        "voice_dir": str(voices.resolve()),
+    }
+    temporary = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(manifest_path)
+    manifest_path.chmod(0o600)
+    print("Pinned PersonaPlex model and voice assets are ready")
+
+
+def pcm_rms(frame: bytes) -> int:
+    if not frame:
+        return 0
+    samples = array("h")
+    samples.frombytes(frame)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return 0
+    return math.isqrt(sum(sample * sample for sample in samples) // len(samples))
+
+
+def resample_command_frame(frame: bytes) -> bytes:
+    """Resample one exact 24 kHz frame to 16 kHz without retained user state."""
+    samples = array("h")
+    samples.frombytes(frame)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if len(samples) != FRAME_SAMPLES:
+        raise PersonaPlexError("conversation microphone returned an incomplete frame")
+    output_count = COMMAND_SAMPLE_RATE * FRAME_MILLISECONDS // 1000
+    converted = array("h")
+    for index in range(output_count):
+        numerator = index * 3
+        left = numerator // 2
+        if numerator % 2:
+            converted.append((samples[left] + samples[left + 1]) // 2)
+        else:
+            converted.append(samples[left])
+    if sys.byteorder == "big":
+        converted.byteswap()
+    return converted.tobytes()
+
+
+class UtteranceSegmenter:
+    """RMS segmenter used only to choose private Whisper utterance boundaries."""
+
+    def __init__(
+        self,
+        *,
+        threshold: int,
+        end_silence_seconds: float,
+        maximum_seconds: float,
+    ) -> None:
+        self.threshold = threshold
+        self.end_frames = max(1, int(end_silence_seconds * 1000 / FRAME_MILLISECONDS))
+        self.maximum_frames = max(1, int(maximum_seconds * 1000 / FRAME_MILLISECONDS))
+        self.pre_roll: deque[bytes] = deque(maxlen=15)
+        self.recent_voice: deque[bool] = deque(maxlen=5)
+        self.frames: list[bytes] = []
+        self.voiced_frames = 0
+        self.silent_frames = 0
+
+    def reset(self) -> None:
+        self.pre_roll.clear()
+        self.recent_voice.clear()
+        self.frames.clear()
+        self.voiced_frames = 0
+        self.silent_frames = 0
+
+    def feed(self, frame: bytes, *, suppress: bool = False) -> bytes | None:
+        if suppress:
+            self.reset()
+            return None
+        active = pcm_rms(frame) >= self.threshold
+        command_frame = resample_command_frame(frame)
+        if not self.frames:
+            self.pre_roll.append(command_frame)
+            self.recent_voice.append(active)
+            if sum(self.recent_voice) < 3:
+                return None
+            self.frames = list(self.pre_roll)
+            self.voiced_frames = sum(self.recent_voice)
+            self.silent_frames = 0
+            return None
+
+        self.frames.append(command_frame)
+        if active:
+            self.voiced_frames += 1
+            self.silent_frames = 0
+        else:
+            self.silent_frames += 1
+        if self.silent_frames < self.end_frames and len(self.frames) < self.maximum_frames:
+            return None
+        utterance = b"".join(self.frames) if self.voiced_frames >= 8 else None
+        self.reset()
+        return utterance
+
+
+def microphone_command() -> list[str]:
+    ffmpeg = shutil.which(os.environ.get("GRID4X3_VOICE_FFMPEG", "ffmpeg"))
+    if not ffmpeg:
+        raise PersonaPlexError("FFmpeg is required for PersonaPlex microphone capture")
+    source = os.environ.get("GRID4X3_VOICE_AUDIO_SOURCE", "default")
+    return [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "pulse",
+        "-i",
+        source,
+        "-ac",
+        "1",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+
+
+def player_command() -> list[str]:
+    override = os.environ.get("GRID4X3_PERSONAPLEX_PLAYER")
+    if override:
+        command = shlex.split(override)
+        if not command:
+            raise PersonaPlexError("PersonaPlex player override is empty")
+        executable = shutil.which(command[0]) or command[0]
+        return [executable, *command[1:]]
+    ffplay = shutil.which("ffplay")
+    if not ffplay:
+        raise PersonaPlexError(
+            "ffplay is required for streaming PersonaPlex replies; install FFmpeg"
+        )
+    return [
+        ffplay,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nodisp",
+        "-autoexit",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "f32le",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-ac",
+        "1",
+        "-i",
+        "pipe:0",
+    ]
+
+
+def private_marker_active(path: Path) -> bool:
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        path.is_file()
+        and not path.is_symlink()
+        and details.st_uid == os.getuid()
+        and not details.st_mode & 0o077
+    )
+
+
+async def terminate_process(process: asyncio.subprocess.Process | None) -> None:
+    if process is None or process.returncode is not None:
+        return
+    process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=2)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+
+
+async def route_utterances(
+    queue: asyncio.Queue[bytes | None],
+    stop_event: asyncio.Event,
+    arguments: argparse.Namespace,
+) -> None:
+    runtime = Path(arguments.runtime_dir)
+    private_directory(runtime)
+    while not stop_event.is_set():
+        utterance = await queue.get()
+        if utterance is None:
+            return
+        utterance_dir = Path(tempfile.mkdtemp(prefix="conversation-", dir=runtime))
+        utterance_dir.chmod(0o700)
+        audio_path = utterance_dir / "utterance.wav"
+        process: asyncio.subprocess.Process | None = None
+        try:
+            with wave.open(str(audio_path), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(COMMAND_SAMPLE_RATE)
+                output.writeframes(utterance)
+            audio_path.chmod(0o600)
+            process = await asyncio.create_subprocess_exec(
+                arguments.router_python,
+                arguments.router_script,
+                "conversation-route-audio",
+                arguments.socket,
+                arguments.window,
+                str(audio_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await process.communicate()
+            receipt = stdout.decode("utf-8", errors="replace").strip()
+            if process.returncode == 0 and receipt == "STOP":
+                stop_event.set()
+        except asyncio.CancelledError:
+            await terminate_process(process)
+            raise
+        finally:
+            shutil.rmtree(utterance_dir, ignore_errors=True)
+
+
+async def run_session(arguments: argparse.Namespace) -> None:
+    try:
+        import aiohttp
+        import numpy
+        import sphn
+    except ImportError as error:
+        raise PersonaPlexError(
+            "PersonaPlex runtime is incomplete; rerun 'grid4x3-voice setup-conversation'"
+        ) from error
+
+    if not SAFE_VOICE_PATTERN.fullmatch(arguments.voice):
+        raise PersonaPlexError("PersonaPlex voice must be a simple .pt filename")
+    if not 1 <= arguments.port <= 65535:
+        raise PersonaPlexError("PersonaPlex port must be between 1 and 65535")
+    if (
+        arguments.inactivity_seconds <= 0
+        or arguments.maximum_seconds <= 0
+        or arguments.echo_guard_seconds < 0
+        or arguments.piper_tail_seconds < 0
+    ):
+        raise PersonaPlexError("conversation timeouts must be positive")
+    if arguments.rms_threshold <= 0:
+        raise PersonaPlexError("conversation RMS threshold must be positive")
+
+    query = urlencode({"voice_prompt": arguments.voice, "text_prompt": PERSONA_PROMPT})
+    uri = f"ws://127.0.0.1:{arguments.port}/api/chat?{query}"
+    stop_event = asyncio.Event()
+    queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=4)
+    segmenter = UtteranceSegmenter(
+        threshold=arguments.rms_threshold,
+        end_silence_seconds=arguments.end_silence_seconds,
+        maximum_seconds=arguments.maximum_utterance_seconds,
+    )
+    last_user_voice = time.monotonic()
+    last_output_audio = 0.0
+    last_piper_audio = 0.0
+    speech_active_marker = Path(arguments.runtime_dir) / "speech-active"
+    microphone: asyncio.subprocess.Process | None = None
+    player: asyncio.subprocess.Process | None = None
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop_event.set)
+
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=None)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:  # noqa: SIM117
+            async with session.ws_connect(uri, max_msg_size=8 * 1024 * 1024) as websocket:
+                handshake = await asyncio.wait_for(websocket.receive(), timeout=120)
+                if (
+                    handshake.type != aiohttp.WSMsgType.BINARY
+                    or not handshake.data
+                    or handshake.data[0] != 0
+                ):
+                    raise PersonaPlexError("PersonaPlex did not complete its private handshake")
+
+                microphone = await asyncio.create_subprocess_exec(
+                    *microphone_command(),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                player = await asyncio.create_subprocess_exec(
+                    *player_command(),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                if microphone.stdout is None or player.stdin is None:
+                    raise PersonaPlexError("could not open PersonaPlex audio pipes")
+                opus_writer = sphn.OpusStreamWriter(SAMPLE_RATE)
+                opus_reader = sphn.OpusStreamReader(SAMPLE_RATE)
+
+                async def send_microphone() -> None:
+                    nonlocal last_piper_audio, last_user_voice
+                    while not stop_event.is_set():
+                        try:
+                            frame = await microphone.stdout.readexactly(FRAME_BYTES)
+                        except asyncio.IncompleteReadError as error:
+                            detail = ""
+                            if microphone.stderr is not None:
+                                detail = (await microphone.stderr.read()).decode(
+                                    "utf-8", errors="replace"
+                                ).strip()
+                            raise PersonaPlexError(
+                                detail.splitlines()[-1]
+                                if detail
+                                else "PersonaPlex microphone capture stopped"
+                            ) from error
+                        now = time.monotonic()
+                        piper_active = private_marker_active(speech_active_marker)
+                        if piper_active:
+                            last_piper_audio = now
+                        level = pcm_rms(frame)
+                        if not piper_active and level >= arguments.rms_threshold:
+                            last_user_voice = time.monotonic()
+                        persona_frame = b"\x00" * len(frame) if piper_active else frame
+                        samples = numpy.frombuffer(
+                            persona_frame, dtype="<i2"
+                        ).astype(numpy.float32)
+                        opus_writer.append_pcm(samples / 32768.0)
+                        while True:
+                            encoded = opus_writer.read_bytes()
+                            if not encoded:
+                                break
+                            await websocket.send_bytes(b"\x01" + encoded)
+                        suppress = (
+                            piper_active
+                            or now - last_piper_audio < arguments.piper_tail_seconds
+                            or now - last_output_audio < arguments.echo_guard_seconds
+                        )
+                        utterance = segmenter.feed(frame, suppress=suppress)
+                        if utterance is not None:
+                            with contextlib.suppress(asyncio.QueueFull):
+                                queue.put_nowait(utterance)
+
+                async def receive_persona() -> None:
+                    nonlocal last_output_audio, last_piper_audio
+                    async for message in websocket:
+                        if message.type in {
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.ERROR,
+                        }:
+                            stop_event.set()
+                            return
+                        if message.type != aiohttp.WSMsgType.BINARY or not message.data:
+                            continue
+                        kind = message.data[0]
+                        if kind == 1:
+                            opus_reader.append_bytes(message.data[1:])
+                            while True:
+                                pcm = opus_reader.read_pcm()
+                                if pcm.shape[-1] == 0:
+                                    break
+                                now = time.monotonic()
+                                if private_marker_active(speech_active_marker):
+                                    last_piper_audio = now
+                                if now - last_piper_audio < arguments.piper_tail_seconds:
+                                    continue
+                                last_output_audio = now
+                                player.stdin.write(
+                                    numpy.asarray(pcm, dtype=numpy.float32).tobytes()
+                                )
+                                await player.stdin.drain()
+                        elif kind == 5:
+                            raise PersonaPlexError("PersonaPlex returned a private session error")
+                        # Kind 2 is model-generated text. It is intentionally
+                        # neither displayed nor passed to the action router.
+
+                async def monitor() -> None:
+                    started = time.monotonic()
+                    while not stop_event.is_set():
+                        await asyncio.sleep(0.2)
+                        now = time.monotonic()
+                        if now - last_user_voice >= arguments.inactivity_seconds:
+                            stop_event.set()
+                        if now - started >= arguments.maximum_seconds:
+                            stop_event.set()
+
+                router = asyncio.create_task(
+                    route_utterances(queue, stop_event, arguments), name="trusted-router"
+                )
+                workers = [
+                    asyncio.create_task(send_microphone(), name="microphone"),
+                    asyncio.create_task(receive_persona(), name="persona-audio"),
+                    asyncio.create_task(monitor(), name="session-timeout"),
+                ]
+                stopper = asyncio.create_task(stop_event.wait(), name="session-stop")
+                done, _ = await asyncio.wait(
+                    [*workers, stopper], return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    if task is not stopper and not task.cancelled():
+                        exception = task.exception()
+                        if exception is not None:
+                            raise exception
+                stop_event.set()
+                while queue.full():
+                    queue.get_nowait()
+                queue.put_nowait(None)
+                for task in [*workers, stopper]:
+                    task.cancel()
+                await asyncio.gather(*workers, stopper, return_exceptions=True)
+                try:
+                    await asyncio.wait_for(router, timeout=180)
+                except asyncio.TimeoutError:
+                    router.cancel()
+                    await asyncio.gather(router, return_exceptions=True)
+                    raise PersonaPlexError("trusted command transcription did not finish")
+    finally:
+        await terminate_process(microphone)
+        if player is not None and player.stdin is not None:
+            player.stdin.close()
+            with contextlib.suppress(Exception):
+                await player.stdin.wait_closed()
+        await terminate_process(player)
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="action", required=True)
+    download_parser = subparsers.add_parser("download", help="download pinned model assets")
+    download_parser.add_argument("--repo", required=True)
+    download_parser.add_argument("--revision", required=True)
+    download_parser.add_argument("--voice", required=True)
+    download_parser.add_argument("--artifact-root", required=True)
+    download_parser.add_argument("--manifest", required=True)
+
+    session_parser = subparsers.add_parser("session", help="run one headless conversation")
+    session_parser.add_argument("--port", required=True, type=int)
+    session_parser.add_argument("--voice", required=True)
+    session_parser.add_argument("--socket", required=True)
+    session_parser.add_argument("--window", required=True)
+    session_parser.add_argument("--runtime-dir", required=True)
+    session_parser.add_argument("--router-python", required=True)
+    session_parser.add_argument("--router-script", required=True)
+    session_parser.add_argument(
+        "--inactivity-seconds",
+        type=float,
+        default=float(os.environ.get("GRID4X3_CONVERSATION_INACTIVITY", "60")),
+    )
+    session_parser.add_argument(
+        "--maximum-seconds",
+        type=float,
+        default=float(os.environ.get("GRID4X3_CONVERSATION_MAX_SECONDS", "600")),
+    )
+    session_parser.add_argument(
+        "--maximum-utterance-seconds",
+        type=float,
+        default=float(os.environ.get("GRID4X3_CONVERSATION_MAX_UTTERANCE", "30")),
+    )
+    session_parser.add_argument(
+        "--end-silence-seconds",
+        type=float,
+        default=float(os.environ.get("GRID4X3_CONVERSATION_END_SILENCE", "0.6")),
+    )
+    session_parser.add_argument(
+        "--echo-guard-seconds",
+        type=float,
+        default=float(os.environ.get("GRID4X3_CONVERSATION_ECHO_GUARD", "0.45")),
+    )
+    session_parser.add_argument(
+        "--piper-tail-seconds",
+        type=float,
+        default=float(os.environ.get("GRID4X3_CONVERSATION_PIPER_TAIL", "1.0")),
+    )
+    session_parser.add_argument(
+        "--rms-threshold",
+        type=int,
+        default=int(os.environ.get("GRID4X3_CONVERSATION_RMS_THRESHOLD", "650")),
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    arguments = parse_arguments()
+    try:
+        if arguments.action == "download":
+            download(arguments)
+        else:
+            asyncio.run(run_session(arguments))
+    except (OSError, PersonaPlexError, ValueError) as error:
+        fail(str(error))
+    except KeyboardInterrupt:
+        fail("cancelled")
+
+
+if __name__ == "__main__":
+    main()

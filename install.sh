@@ -17,6 +17,8 @@ install -m 0755 \
     "$repo_dir/bin/grid4x3-audio" \
     "$repo_dir/bin/grid4x3-agents" \
     "$repo_dir/bin/grid4x3-menu" \
+    "$repo_dir/bin/grid4x3-personaplex" \
+    "$repo_dir/bin/grid4x3-personaplex-server" \
     "$repo_dir/bin/grid4x3-project-border" \
     "$repo_dir/bin/grid4x3-project-menu" \
     "$repo_dir/bin/grid4x3-speech-player" \

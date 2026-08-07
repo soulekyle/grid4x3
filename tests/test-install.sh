@@ -16,6 +16,8 @@ for command in \
     grid4x3-audio \
     grid4x3-agents \
     grid4x3-menu \
+    grid4x3-personaplex \
+    grid4x3-personaplex-server \
     grid4x3-project-border \
     grid4x3-project-menu \
     grid4x3-speech-player \

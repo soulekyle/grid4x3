@@ -23,6 +23,8 @@ shellcheck \
 python3 - \
     "$repo_dir/bin/tmux-pane-label" \
     "$repo_dir/bin/grid4x3-audio" \
+    "$repo_dir/bin/grid4x3-personaplex" \
+    "$repo_dir/bin/grid4x3-personaplex-server" \
     "$repo_dir/bin/grid4x3-speech-player" \
     "$repo_dir/bin/grid4x3-speech-server" \
     "$repo_dir/bin/grid4x3-voice" \
